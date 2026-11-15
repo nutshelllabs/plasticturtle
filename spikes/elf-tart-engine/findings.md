@@ -563,6 +563,17 @@ below. It checks `pmset -g log` for a real sleep and reports NOT RUN without
 one. Its plumbing was tested with `S8_NO_PROMPT=1` against a scratch copy of
 this file.
 
+**Sleep/wake, person-run 2026-11-15 12:22: PASS.**
+
+- before sleep (2026-11-15 12:20:25): tart run pid 61389, shim pid 61398, marker 6 lines sha 5cd99d5bf938, guest boot 1794774009, host 27.2.1, tart 2.41.1
+- host sleep entries in pmset log since 2026-11-15 12:20:25: 2 (first: 2026-11-15 12:20:57 -0800 Sleep 	Entering Sleep state due to 'Software Sleep pid=61670':TCPKeepAlive=active Using Batt (Charge:58%) 72 secs ; last wake: 2026-11-15 12:22:09 -0800 Kernel Client Acks 	Delays to Wake notifications: [Codec Output driver is slow(msg: WillChangeState to 1)(74 ms)] [RTBuddy(ANS2) drive)
+- after wake (2026-11-15 12:22:18): tart run alive=yes, shim alive=yes, tart list says running
+- ssh answered 0.1s after Enter; same guest boot: NO; guest clock minus host clock: 0 s; marker intact: yes
+- shim still filtering: denied-name lookup in the guest gives NXDOMAIN (shim log DENY lines for it: 2)
+- tart stop: rc 0 [ ], tart run gone after 0.3 s: yes
+- start to sshd: 7.5 s; new guest boot: yes; marker intact: yes
+- elfspike-s8 left stopped (kept); running VMs now: []
+
 <!-- s8-sleep-wake.sh inserts its result above this line -->
 
 ## S9 — Image layering and GUI: PASS (two caveats for elf)
@@ -690,5 +701,17 @@ person-run**.
 - shim DENYs during the session, Apple's own names and addresses excluded: []
 - collect: 0.3 s, bundle verify: okay, 432 bytes; host refs/guest/elfspike-s10/main = fb2d3b6 s10: dry-run commit in the guest, parent is the seed: yes
 - teardown: shutdown + delete 14.6 s; running VMs now: []; total 49.3 s
+
+**Run 2026-11-15 12:11 (person-run with a real token): PASS.**
+
+- boot: clone 5.2 s, start to sshd 15.7 s, guest 192.168.252.12, policy restricted allow=[api.anthropic.com], shim restricted, 1 allow patterns
+- seed: 0.6 s (bundle on ssh stdin; guest main = host main d7d65d6, no remote)
+- claude in guest: 2.1.325 (Claude Code) (host binary, 331 MiB, copied in 3.3 s); sshd: AcceptEnv CLAUDE_CODE_OAUTH_TOKEN AcceptEnv LANG AcceptEnv LC_*
+- session (claude -p, token by SendEnv, nonessential traffic off): rc 0 in 4.8 s; is_error=false turns=2 duration_ms=3932 api_ms=3324 cost_usd=0.027188999999999998 result=DONE
+- keychain prompt in the guest (SecurityAgent running): no
+- stub on host 127.0.0.1:25090 recorded: /s10 commit=e177033fd5723b0dd6c35814385e9951d48aeae3 
+- shim DENYs during the session, Apple's own names and addresses excluded: []
+- collect: 0.4 s, bundle verify: okay, 479 bytes; host refs/guest/elfspike-s10/main = e177033 s10: commit made by claude in the guest, parent is the seed: yes
+- teardown: shutdown + delete 13.8 s; running VMs now: []; total 51.8 s
 
 <!-- s10-end-to-end.sh inserts its result above this line -->
