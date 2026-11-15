@@ -6,13 +6,26 @@ installed shim, plain `ssh`; no plasticturtle subcommand drives a VM).
 
 | | |
 |---|---|
-| Date | 2026-11-15 (S1–S9; S8 sleep/wake pending) |
+| Date | 2026-11-15 (S1–S9, S10's token-free parts; S8 sleep/wake and S10's claude step pending, person-run) |
 | Host | macOS 27.2.1 (26B131), Apple M2 Pro, 12 cores, 32 GiB RAM; ~22 GiB free on the data volume |
 | tart | 2.41.1, Homebrew `openai/tools/tart`, `/opt/homebrew/bin/tart` (the tap's `softnet` 0.25.0 is installed but unused: the shim shadows it) |
 | plasticturtle | fork at `d32769f` (`v0.1.0-5-gd32769f`); installed shim `~/.local/state/plasticturtle/firewall/softnet`, sha256 `e76446b0…`, root-owned setuid, built by go1.27.3 from `vcs.revision=d32769ff…`, `vcs.modified=false` |
 | Base image | `ghcr.io/cirruslabs/macos-golden-gate-base:latest` = `@sha256:4859ea9483a1f6e377301f23a5243798044266a373fc36635e9dcd045e09292f` (50 GB disk, 38 GB on host; 4 vCPU, 8 GiB, 1024×768) |
 | Xcode image | `ghcr.io/cirruslabs/macos-golden-gate-xcode:27.2` = `@sha256:d7641b1d985fd53fbac071c663bf249007b9b387e16b7d576144588acb1d93f9` (140 GB disk, 89 GB on host) |
 | Guest | macOS 27.2 (26B123), OpenSSH_10.5p1 / LibreSSL 3.3.6 (the host client is the same version) |
+
+## How to finish this spike
+
+Two steps need a person at the Mac. Both scripts insert their own result into
+this file:
+
+```sh
+cd spikes/elf-tart-engine/scripts
+CLAUDE_CODE_OAUTH_TOKEN=<your token> ./s10-end-to-end.sh   # S10, ~2 min, your token
+./s8-sleep-wake.sh                                          # S8 sleep/wake, at a terminal
+```
+
+Then read S1–S10 and decide go/no-go. Closing the epic records that decision.
 
 ## How to re-run
 
@@ -29,6 +42,8 @@ S3_STEPS="b e" ./s3-exec.sh  # only some S3 sections
 ./s7-two-vms.sh              # S7; creates and deletes elfspike-{trunk,owner-a,owner-b} (~3 min)
 ./s8-recovery.sh             # S8 faults 1, 2, 3a, 3b; KEEPS elfspike-s8 stopped (~3 min)
 ./s8-sleep-wake.sh           # S8 sleep/wake: person-run at a terminal, see S8
+./s10-end-to-end.sh          # S10: person-run with CLAUDE_CODE_OAUTH_TOKEN; creates and deletes elfspike-s10
+S10_DRY_RUN=1 ./s10-end-to-end.sh  # S10 token-free parts only
 ```
 
 `lib.sh` holds the shared helpers (clone, start under the shim, wait for sshd,
@@ -622,6 +637,58 @@ Caveats elf has to design around:
 `./s9-layer.sh` deletes both VMs at the end (`left_running=` empty), and
 `tart list` still shows both golden images.
 
-## S10 — Person-run end to end
+## S10 — Person-run end to end: pending, person-run (token-free parts PASS)
 
-pending
+[`scripts/s10-end-to-end.sh`](scripts/s10-end-to-end.sh) runs one elf-shaped
+session in a guest, end to end, with the person's own token:
+
+1. It clones `elfspike-s10` from the base image and boots it under
+   `restricted` with the hardened shim and S4's allowlist for claude,
+   `api.anthropic.com` (`SPIKE_ALLOW` overrides it).
+2. It seeds a one-commit host repo into the guest with `vm_seed_repo` (S5).
+3. It copies the host's own `claude` binary in over ssh stdin (S4), and adds
+   the sshd drop-in `AcceptEnv CLAUDE_CODE_OAUTH_TOKEN` (S3 a).
+4. It runs `claude -p --output-format json --max-turns 10
+   --dangerously-skip-permissions` under `timeout 300`, in one plain `ssh -T`
+   session. The prompt crosses on stdin. `CLAUDE_CODE_OAUTH_TOKEN` travels by
+   SSH env request (`SendEnv`), and `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`
+   is set in the remote command. The same session carries `-R
+   127.0.0.1:18080:127.0.0.1:<port>` to a stub listener on host `127.0.0.1`,
+   which records each request body. The prompt has claude commit `s10.txt` and
+   POST `commit=<sha>` to the guest's `127.0.0.1:18080`. The remote command
+   first checks that the token arrived (exit 97 if not), because a refused env
+   request is invisible to the client (S3 a).
+5. It collects the commit with `vm_collect_repo` (`git bundle create -` on ssh
+   stdout, then `git bundle verify`, S5). It checks that the collected tip is
+   the guest's `main`, that its parent is the seed, and that it is the commit
+   the stub was told about.
+6. It records any non-Apple shim DENY during the session (S4 left open which
+   extra hosts an OAuth token needs), and whether a keychain prompt
+   (`SecurityAgent`) appeared in the guest. It then deletes `elfspike-s10`
+   and inserts its result block below.
+
+The token is read from the invoking environment only, and the script refuses
+to start without it. It is unexported before anything is started, so tart, the
+shim, the stub and every other ssh run without it. Only the one ssh that runs
+claude gets it back in its environment. It is never put on a command line,
+written to a file or logged, and the guest that saw it is deleted.
+
+`S10_DRY_RUN=1` runs every part that needs no token and never reads
+`CLAUDE_CODE_OAUTH_TOKEN`. It sends a dummy value through the same env request
+and checks its hash in the guest, and it runs `claude --version` in the guest.
+In place of claude, `git commit` and `curl -X POST` run inside the same `ssh -T
+-R` session. The dry run's block is below. The claude step is **pending:
+person-run**.
+
+**Run 2026-11-15 10:13 (dry run, no token): token-free parts PASS; claude step pending: person-run.**
+
+- boot: clone 5.7 s, start to sshd 16.1 s, guest 192.168.252.11, policy restricted allow=[api.anthropic.com], shim restricted, 1 allow patterns
+- seed: 0.5 s (bundle on ssh stdin; guest main = host main 612f5c9, no remote)
+- claude in guest: 2.1.325 (Claude Code) (host binary, 331 MiB, copied in 3.6 s); sshd: AcceptEnv CLAUDE_CODE_OAUTH_TOKEN AcceptEnv LANG AcceptEnv LC_*
+- session (dry run, git + curl in place of claude): rc 0 in 0.2 s; dummy CLAUDE_CODE_OAUTH_TOKEN by SendEnv arrived intact: yes; curl through -R: recorded 
+- stub on host 127.0.0.1:23791 recorded: /s10 commit=fb2d3b6309803eb773b59410d50a53556425e0a2 
+- shim DENYs during the session, Apple's own names and addresses excluded: []
+- collect: 0.3 s, bundle verify: okay, 432 bytes; host refs/guest/elfspike-s10/main = fb2d3b6 s10: dry-run commit in the guest, parent is the seed: yes
+- teardown: shutdown + delete 14.6 s; running VMs now: []; total 49.3 s
+
+<!-- s10-end-to-end.sh inserts its result above this line -->
