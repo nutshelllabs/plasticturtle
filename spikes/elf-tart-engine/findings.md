@@ -6,7 +6,7 @@ installed shim, plain `ssh`; no plasticturtle subcommand drives a VM).
 
 | | |
 |---|---|
-| Date | 2026-11-15 (S1–S3, S6, S9) |
+| Date | 2026-11-15 (S1–S9; S8 sleep/wake pending) |
 | Host | macOS 27.2.1 (26B131), Apple M2 Pro, 12 cores, 32 GiB RAM; ~22 GiB free on the data volume |
 | tart | 2.41.1, Homebrew `openai/tools/tart`, `/opt/homebrew/bin/tart` (the tap's `softnet` 0.25.0 is installed but unused: the shim shadows it) |
 | plasticturtle | fork at `d32769f` (`v0.1.0-5-gd32769f`); installed shim `~/.local/state/plasticturtle/firewall/softnet`, sha256 `e76446b0…`, root-owned setuid, built by go1.27.3 from `vcs.revision=d32769ff…`, `vcs.modified=false` |
@@ -24,11 +24,16 @@ S3_STEPS="b e" ./s3-exec.sh  # only some S3 sections
 ./s6-xcode.sh                # S6; makes elfspike-s6warm + elfspike-s6run, deletes both (~3 min)
 ./s6-xcode.sh run clean      # S6 gate part only, reusing a kept elfspike-s6warm (S6_KEEP=1)
 ./s9-layer.sh                # S9; makes elfspike-s9layer + elfspike-s9child, deletes both (~2 min)
+./s4-network.sh              # S4 a..k; creates and deletes elfspike-s4 (~4 min)
+./s5-bundle.sh               # S5; creates and deletes elfspike-s5 (~1 min)
+./s7-two-vms.sh              # S7; creates and deletes elfspike-{trunk,owner-a,owner-b} (~3 min)
+./s8-recovery.sh             # S8 faults 1, 2, 3a, 3b; KEEPS elfspike-s8 stopped (~3 min)
+./s8-sleep-wake.sh           # S8 sleep/wake: person-run at a terminal, see S8
 ```
 
 `lib.sh` holds the shared helpers (clone, start under the shim, wait for sshd,
-authorise the spike key, `ssh -T`, push a repo as a git bundle, graceful
-shutdown, stop, delete, cleanup). It exports `TART_NO_AUTO_PRUNE=1`, so no
+authorise the spike key, `ssh -T`, push a repo as a git bundle, seed and
+collect a repo as git bundles (S5), graceful shutdown, stop, delete, cleanup). It exports `TART_NO_AUTO_PRUNE=1`, so no
 clone can evict the golden images from tart's OCI cache, and the S6/S9 scripts
 check that both images are still listed after every clone.
 Persistent scratch lives in `~/.local/state/elf-tart-spike` (spike ssh key,
@@ -217,13 +222,126 @@ host-loopback HTTP server: guest `curl http://127.0.0.1:18080/x` returned the
 host's file (`hello-from-host-69644`). The forward rides the ssh connection,
 so the restricted firewall does not affect it.
 
-## S4 — Live firewall
+## S4 — Live firewall: PASS
 
-pending
+`scripts/s4-network.sh` boots `elfspike-s4` from the base image under the
+hardened shim with `{"policy": "restricted", "allow": ["github.com"]}`, probes
+from inside the guest, and reads each verdict back from the shim's own log.
+That log is now readable without sudo: `vm_start` creates it as the user first.
+The shim writes its first line while still root, and a file it creates itself is
+`root` 0600 (S1). Appending to an existing file keeps the user's ownership. The
+guest is 192.168.252.2, and its gateway and only resolver is 192.168.252.1.
+Raw output: `~/.local/state/elf-tart-spike/logs/s4-network.txt`.
 
-## S5 — Git bundle channel
+| probe (in the guest) | result | shim log (count × line) |
+|---|---|---|
+| `curl https://github.com/` (allowed) | HTTP 200, DNS 0.01–0.05 s, total 0.17–0.19 s | no DENY for github |
+| `dig elf-denied-probe.example.com` | **NXDOMAIN in 0–1 ms** | `2 × DENY blocked DNS for "elf-denied-probe.example.com" (not in allowlist)` |
+| `curl https://elf-denied-probe.example.com/` | `Could not resolve host`, after 0.03–0.22 s | (same) |
+| raw IP: `curl https://1.1.1.1/`, `nc 93.184.215.14 80` | `http=000`, nc rc 1 | `5 × blocked egress to 1.1.1.1 (no allowed DNS answer pinned it)`, `3 × … 93.184.215.14 …` |
+| IPv6: `ping6 ff02::1%en0`, `curl -6 https://[2606:4700:4700::1111]/` | curl: `Couldn't connect to server` (no v6 route) | `3 × DENY non-IPv4 egress (IPv6) dropped` |
+| foreign resolver: `dig @1.1.1.1`, `dig @8.8.8.8` | `connection timed out; no servers could be reached` | `1 × blocked DNS to non-infrastructure resolver 1.1.1.1`, same for 8.8.8.8 |
+| TCP to :53 on an arbitrary host: `nc -z 8.8.8.8 53` | rc 1 | `3 × blocked non-UDP DNS egress to 8.8.8.8` |
+| DNS over TCP to the gateway: `dig +tcp @192.168.252.1` | timed out | `11 × blocked non-UDP DNS egress to 192.168.252.1` |
+| host listener `0.0.0.0:<port>`, from the guest to the gateway, `:<port>` and `:22` | curl `000`, nc rc 1, both ports | `46 × DENY blocked guest-initiated egress to host 192.168.252.1` |
+| same listener, from the guest to the host's LAN address 192.168.5.4, `:<port>` and `:22` | curl `000`, nc rc 1, both ports | `15 × blocked egress to 192.168.5.4 (no allowed DNS answer pinned it)` |
+| the listener's own request log during the guest probes | **0 requests**. It answered the host's self-checks on both 127.0.0.1 and 192.168.5.4 (HTTP 200), so it was reachable | |
+| remote forward `ssh -R 127.0.0.1:18080:127.0.0.1:<port>` to a host-loopback HTTP server | guest `curl http://127.0.0.1:18080/x` returned `hello-from-host-2066` | (rides the ssh connection) |
 
-pending
+- `ping6` to `ff02::1` still reports 2 replies. They are the guest's own
+  multicast loopback, while the shim's log shows the IPv6 frames dropped at
+  egress. The guest has only a link-local IPv6 address.
+- A denied name never leaves the host. The shim answers the query itself with
+  a locally built NXDOMAIN (`handleDNSQuery`), so lookups fail at once and
+  nothing waits out a timeout.
+- **The log is chatty.** An idle macOS guest constantly asks for Apple
+  hostnames (`api.smoot.apple.com`, `xp.apple.com`, `swscan.apple.com`, …),
+  connects to hard-coded Apple addresses (17.253.x.x), and sends mDNS and
+  IPv6. All of it is denied. The log grew by about 19 KB in the first 30 s
+  after boot. elf should not show this log to a person unfiltered.
+
+**A corrupt policy file fails the boot: PASS.** `tart run --no-graphics
+--net-softnet` was run in the foreground with the same environment as
+`vm_start`, once with each bad policy:
+
+| policy file | `tart run` exit code | after | `tart run` output (the shim's stderr, then tart's error) |
+|---|---|---|---|
+| truncated JSON | 1 | 0.4 s | `plasticturtle-softnet-shim: PT_NETFW_POLICY …/truncated.json: netfw: parse policy: unexpected EOF` / `RuntimeFailed(why: "Softnet process terminated prematurely")` |
+| misspelt key `"alow"` | 1 | 0.4 s | `… netfw: parse policy: json: unknown field "alow"` / same |
+| `"policy": "restrict"` | 1 | 0.4 s | `… unknown policy "restrict" (want "open" or "restricted")` / same |
+| missing file | 1 | 0.4 s | `… PT_NETFW_POLICY: policy unreadable: open …/missing.json: no such file or directory` / same |
+
+The shim log also gets the same line as `fatal: …`, and the VM is not left
+running.
+
+**claude's domains, with `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`:
+`api.anthropic.com` only.** No token was used. The host's own native `claude`
+binary (2.1.325, 331 MiB) was copied in over ssh stdin in 1.7 s, so the
+installer's domains were never involved. Every DNS query was captured two
+ways: the shim's DENY lines, and `tcpdump` on the guest's `en0`, which also
+sees queries the shim allows.
+
+| invocation (in the guest) | allowlist | output, exit code | names queried (Apple's own background names excluded) |
+|---|---|---|---|
+| `claude --version` | github.com | `2.1.325 (Claude Code)`, 0 | none |
+| `claude -p hello` (no credentials) | github.com | `Not logged in · Please run /login`, 1 | none |
+| `ANTHROPIC_API_KEY=<fake> claude -p hello` | github.com | **nothing; still running at the 60 s timeout** (124) | `api.anthropic.com` (A and AAAA), denied |
+| same, VM rebooted with `api.anthropic.com` added | github.com, api.anthropic.com | `Invalid API key · Fix external API key`, 1 | `api.anthropic.com` only; no DENY for anything else |
+
+- When `api.anthropic.com` is denied, claude **retries silently instead of
+  failing**. A session with a wrong allowlist looks hung, not broken. elf
+  should time it out, or check the allowlist itself.
+- Not covered: a real login (OAuth/subscription) token may also need hosts
+  for token refresh, and MCP servers or web tools have hosts of their own.
+  S10, run with cfesler's token, is where that shows up.
+
+**SwiftPM re-confirmed: `github.com` alone.** In the same VM, the Command Line
+Tools' `swift package resolve` of a one-dependency package (`swift-numerics`
+1.1.1, the S6 dependency) succeeded: rc 0, 18 s cold on the first run and 3 s
+on the second. The shim logged no DENY for any non-Apple name, which matches
+S6's xcodebuild result.
+
+**DNS over TCP was not needed by anything here.** The shim drops TCP to port
+53, as Part A intended (11 DENY lines for `dig +tcp`). SwiftPM and claude made
+no TCP DNS attempt: the DENY windows have no `non-UDP DNS` line outside the
+deliberate probes.
+
+## S5 — Git bundle channel: PASS
+
+`scripts/s5-bundle.sh` uses two new helpers in `lib.sh`, which S10 can reuse:
+- **`vm_seed_repo NAME SRC DEST`**: `git bundle create - --branches` on the
+  host goes into ssh stdin, to a file in the guest's `/tmp`. The guest then
+  runs `git init` + `git fetch <file>`, and the file is removed. DEST gets
+  every branch, has SRC's branch checked out and has **no remote**, and
+  records each seeded tip under `refs/elf/seed/*`.
+- **`vm_collect_repo NAME DEST SRC OUT`**: in the guest, `git bundle create -
+  --branches --not --glob=refs/elf/seed/*` writes to ssh stdout, into OUT on
+  the host. The host then runs `git bundle verify` in SRC and fetches into
+  `refs/guest/NAME/*`.
+
+The test repo had 10 commits of 5 MiB of random data each (incompressible),
+plus a second branch. Its bundle is **50 MiB**. The guest runs Apple Git 2.54.0;
+the host has git 2.56.1. Raw output:
+`~/.local/state/elf-tart-spike/logs/s5-bundle.txt`.
+
+| step | time | evidence |
+|---|---|---|
+| host `git bundle create` to a file (for scale) | 2.7–2.8 s | 50 MiB |
+| **seed** (bundle → ssh stdin → guest file → fetch → checkout) | **3.8–3.9 s** | the guest has `main,side`, `main` checked out, `remotes=[]`, no `remote.*` config, `refs/elf/seed/{main,side}`, clean `git fsck`, no leftover bundle file; tips equal the host's |
+| collect with nothing new | — | rc 1, `fatal: Refusing to create empty bundle.`, no file written |
+| guest work | | 4 commits: 2 on main (one adds 1 MiB), 1 on a new branch `feature`, 1 on `side` |
+| **collect** (`git bundle create -` → ssh stdout → host file → verify → fetch) | **0.3–0.4 s** | 1 MiB bundle, `… is okay`, 3 refs (`feature`, `main`, `side`), requires 2 (the seeded tips); fetched tips equal the guest's |
+| the same bundle verified in an empty repo | — | `error: Repository lacks these prerequisite commits` |
+| re-seed after a new host commit | 4.0 s | `refs/elf/seed/main` moves to `host 11`; the guest's own `main` is untouched |
+
+- Bundles that come out are **thin**: they hold only the guest's new commits.
+  They can be verified and fetched only in a repo that already has the seeded
+  commits, as elf's repo always will.
+- A seed always sends **every branch, in full**. The 50 MiB re-seed cost the
+  same 4 s as the first one. An incremental seed (`--not` the tips the guest
+  already has) would be cheap to add, but this spike did not measure it.
+- No remote is left in the guest at any point. The bundle file is the only
+  thing the fetch reads, and it is deleted once the fetch is done.
 
 ## S6 — Xcode build/test in fresh worktrees: PASS
 
@@ -339,13 +457,98 @@ What this shows:
   uses it: S4 re-confirms the SwiftPM allowlist from its own clone, and
   `S6_KEEP=1` keeps it if needed. No VM was left running (`left_running=` empty).
 
-## S7 — Two VMs at once
+## S7 — Two VMs at once: PASS
 
-pending
+`scripts/s7-two-vms.sh` makes three clones of the base image. Each runs behind
+its own shim on its own /24: trunk `192.168.252.0/24`, owner-a `.251`, owner-b
+`.250`. Owner-b is booted alone once beforehand, so it is an existing, stopped
+clone when the switch reaches it. Raw output:
+`~/.local/state/elf-tart-spike/logs/s7-two-vms.txt`.
 
-## S8 — Recovery
+- **Two at once.** `elfspike-trunk` and `elfspike-owner-a` were started
+  together from fresh clones, and both reached sshd within **20.6 s**. Each
+  guest has 4 vCPUs and 8 GiB. 30 s of 4-thread CPU load in both at once
+  finished in 33.3 s wall (8 guest vCPUs on 12 host cores). Free host memory
+  fell from 6.9 GiB to 68 MiB with both up (32 GiB host). There was no
+  failure, but two 8 GiB guests are about all this Mac takes alongside its
+  own work.
+- **Distinct MACs.** The first clone kept the image's MAC
+  (`a2:f4:9b:b0:a0:68`). tart regenerated it for the next two clones, because
+  a local VM already had it. Each shim enforced its own guest's MAC.
+- **A third is refused.** `tart run elfspike-owner-b` while two were running
+  exited **rc 1 after 0.5 s** with
+  `The number of VMs exceeds the system limit (other running VMs: elfspike-trunk, elfspike-owner-a)`.
+  This is Virtualization.framework's limit of two macOS guests. The shim had
+  been spawned (its log has the root `start …` line) and exited with tart, and
+  no orphan `softnet` was left. Both running VMs were unaffected (the trunk
+  answered ssh straight after).
+- **Switching the owner**, timed to sshd. The trunk stayed up throughout
+  (guest `uptime` 2 min at the end, matching its start time):
 
-pending
+  | switch | stop | start → sshd | total |
+  |---|---|---|---|
+  | graceful (`sudo shutdown -h now` over ssh) of owner-a, start owner-b | 9.9 s | 7.1 s | **17.0 s** |
+  | `tart stop` (power-off) of owner-b, start owner-a | 0.3 s | 7.3 s | **7.6 s** |
+  | graceful of owner-a, start owner-b (repeat) | 8.9 s | 7.1 s | **16.0 s** |
+
+  Owner-b's marker file (written on its first boot) was there after the
+  switch. Starting an existing clone takes about 7 s; the stop is what varies.
+  A graceful stop costs about 9 s more than a power-off. Whether a power-off
+  is safe enough for an owner disk is S8's question.
+- All three clones were shut down and deleted at the end, `tart list` still
+  shows both golden images, and no VM was left running.
+
+## S8 — Recovery: PASS (sleep/wake: pending, person-run)
+
+`scripts/s8-recovery.sh` boots `elfspike-s8` (a base clone) and writes a
+64 MiB random file with `sync`. Before each fault it appends a line to a
+marker file and syncs again. After each recovery (`tart stop`, then start, to
+sshd) it checks every marker line (sha of the whole file) and the 64 MiB
+file's sha-256. Nothing is deleted: `elfspike-s8` is left **stopped** for the
+sleep/wake script. Raw output:
+`~/.local/state/elf-tart-spike/logs/s8-recovery.txt`.
+
+| fault | what happened, before the stop | `tart stop` | start → sshd | disk |
+|---|---|---|---|---|
+| **1** `kill -KILL` of `tart run` | Within 5 s the VM was gone: `tart list` said stopped, and the shim and the Virtualization XPC process had exited. ssh timed out. | rc **2**, `VM "elfspike-s8" is not running` | 6.6 s | markers 1/1, both shas match |
+| **2** `kill -KILL` of the shim | **The VM went down too.** `tart run` exited with `RuntimeFailed(why: "Softnet process terminated prematurely")`, and the XPC process was gone. | rc 2, not running | 7.2 s | 2/2, match |
+| **3a** guest sshd gone (`launchctl bootout system/com.openssh.sshd`) | The VM was still running, and ssh got `Connection refused` | rc 0, 0.2 s | 6.5 s | 3/3, match |
+| **3b** guest frozen (`kill -STOP` of its Virtualization XPC process, state `Ts`) | The VM was still "running", and ssh got `Operation timed out` | rc 0; `tart run` exited **8.1 s** later, and the frozen XPC process was gone | 8.3 s | 4/4, match |
+
+What elf must handle:
+- **Any host-side crash is a power-off.** Losing `tart run` or the shim takes
+  the guest down at once, with no shutdown. Synced writes survived all four
+  times. Unsynced writes were not tested, and a power-off can lose them. An
+  owner VM should be stopped gracefully when possible (S2, S7), and an elf
+  session must not trust work it has not committed.
+- **`tart stop` on a VM that has already died returns rc 2.** A supervisor
+  has to treat that as "already stopped", not as a failure.
+- **A hung guest still stops.** `tart stop` reaches a frozen guest within its
+  10 s timeout. No further kill was needed. (Freezing the XPC process is the
+  closest an unattended session can get to a guest kernel hang. A real hang
+  may behave differently.)
+- In 3b the old shim was still alive just after `tart run` had gone. It exited
+  on its own, and the next start's shim on the same subnet came up normally.
+- **Not detectable from the host:** in 3a and 3b, `tart list` still says
+  "running". A health check has to be an ssh round trip with a timeout, as
+  S3 (e) also showed.
+- Every restart came back on the same clone and the same IP
+  (192.168.252.2), with its disk intact.
+
+**Sleep/wake: pending: person-run.** An unattended session cannot wake the
+host, so this sub-step is [`scripts/s8-sleep-wake.sh`](scripts/s8-sleep-wake.sh),
+for cfesler to run at the final checkpoint:
+`cd spikes/elf-tart-engine/scripts && ./s8-sleep-wake.sh`. It boots
+`elfspike-s8`, writes a synced marker, and asks you to sleep the Mac (at least
+2 minutes) and wake it. It then records whether `tart run`, the shim and ssh
+survived, whether the guest kept its boot and its clock, and whether the shim
+still filters. Then it does `tart stop` + start, checks the marker, and leaves
+the clone stopped. It inserts its verdict here, above the marker comment
+below. It checks `pmset -g log` for a real sleep and reports NOT RUN without
+one. Its plumbing was tested with `S8_NO_PROMPT=1` against a scratch copy of
+this file.
+
+<!-- s8-sleep-wake.sh inserts its result above this line -->
 
 ## S9 — Image layering and GUI: PASS (two caveats for elf)
 

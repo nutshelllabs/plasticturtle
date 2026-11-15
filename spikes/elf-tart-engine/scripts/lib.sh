@@ -12,6 +12,7 @@
 #                 (default: ~/.local/state/plasticturtle/firewall)
 #   SPIKE_SUBNET  sandbox /24 handed to the shim (default: 192.168.252.0/24)
 #   SPIKE_ALLOW   space-separated domain allowlist for the restricted policy
+#   SPIKE_POLICY_FILE  use this policy file as-is instead of writing one
 #
 # Every VM this library creates is named elfspike-<something>, so a cleanup
 # can find exactly the spike's clones: `tart list | grep elfspike-`.
@@ -79,14 +80,22 @@ vm_policy() {
 	echo "$p"
 }
 
+# vm_shim_log NAME — the shim's log for NAME (DENY lines, stats, shutdown).
+vm_shim_log() { echo "$(vmdir "$1")/softnet-shim.log"; }
+
 # vm_start NAME — `tart run --no-graphics --net-softnet` detached, with the
 # shim's environment exactly as internal/supervisor/netfw.go shimEnv builds it.
 # No terminal is attached: stdin is /dev/null and output goes to a log.
+# The shim log is created here, as the user: the shim's first line is written
+# while it is still root, and a log it creates is root-owned 0600 (unreadable
+# without sudo). Appending to an existing file keeps the user's ownership.
 vm_start() {
 	local name=$1 d policy
 	d=$(vmdir "$name")
 	[ -x "$SPIKE_SHIM_DIR/softnet" ] || die "shim not installed at $SPIKE_SHIM_DIR/softnet"
-	policy=$(vm_policy "$name")
+	policy=${SPIKE_POLICY_FILE:-$(vm_policy "$name")}
+	mkdir -p "$d"
+	(umask 077; touch "$d/softnet-shim.log")
 	PATH="$SPIKE_SHIM_DIR:$PATH" \
 		PT_NETFW_POLICY="$policy" \
 		PT_SHIM_LOG="$d/softnet-shim.log" \
@@ -102,6 +111,8 @@ vm_running() { tart list --source local --format json | jq -e --arg n "$1" 'any(
 
 # vm_ip NAME — the guest's address, or nothing.
 vm_ip() { tart ip "$1" 2>/dev/null; }
+# vm_ip_cached NAME — VM_IP when vm_wait_ssh last found it for NAME, else vm_ip.
+vm_ip_cached() { if [ "${VM_IP_NAME:-}" = "$1" ] && [ -n "${VM_IP:-}" ]; then echo "$VM_IP"; else vm_ip "$1"; fi; }
 
 # ssh options: the spike's own key and known_hosts, nothing from ~/.ssh/config.
 spike_ssh_opts() {
@@ -118,11 +129,12 @@ spike_key() {
 }
 
 # vm_wait_ssh NAME [TIMEOUT_S] — poll until sshd accepts a TCP connection and
-# answers with its banner. Prints progress every 10 s. Sets VM_IP.
+# answers with its banner. Prints progress every 10 s. Sets VM_IP, remembered
+# for NAME only (VM_IP_NAME), so ssh to another VM still asks tart for its IP.
 vm_wait_ssh() {
 	local name=$1 timeout=${2:-300} t0 last=0 el banner
 	t0=$(now)
-	VM_IP=
+	VM_IP= VM_IP_NAME=$name
 	while :; do
 		el=$(since "$t0")
 		[ "${el%.*}" -ge "$timeout" ] && { log "$name: no sshd after ${timeout}s"; return 1; }
@@ -143,7 +155,7 @@ vm_wait_ssh() {
 # once with the image's password through SSH_ASKPASS (plain ssh, no sshpass).
 vm_authorize() {
 	local name=$1 ip key askpass
-	ip=${VM_IP:-$(vm_ip "$name")}
+	ip=$(vm_ip_cached "$name")
 	key=$(spike_key)
 	if vm_ssh "$name" true 2>/dev/null; then return 0; fi
 	askpass=$SPIKE_STATE/askpass.sh
@@ -163,7 +175,7 @@ vm_authorize() {
 vm_ssh() {
 	local name=$1 ip
 	shift
-	ip=${VM_IP:-$(vm_ip "$name")}
+	ip=$(vm_ip_cached "$name")
 	[ -n "$ip" ] || die "$name: no IP"
 	# shellcheck disable=SC2046
 	ssh $(spike_ssh_opts) -o BatchMode=yes -o IdentitiesOnly=yes \
@@ -214,6 +226,43 @@ vm_push_repo() {
 			if [ -d '$dest/.git' ]; then git -C '$dest' fetch -q /tmp/elfspike-in.bundle '+refs/heads/*:refs/remotes/host/*'
 			else git clone -q /tmp/elfspike-in.bundle '$dest'; git -C '$dest' fetch -q /tmp/elfspike-in.bundle '+refs/heads/*:refs/remotes/host/*'; fi
 			rm -f /tmp/elfspike-in.bundle"
+}
+
+# vm_seed_repo NAME SRC_REPO DEST — the git channel inward. Every branch of
+# SRC_REPO goes in as one bundle on ssh stdin, written to a file in the guest
+# and fetched into DEST. DEST ends with SRC's branches, SRC's current branch
+# checked out, no remote at all, and each seeded tip recorded under
+# refs/elf/seed/* (what vm_collect_repo leaves out). Re-seeding an existing
+# DEST only moves refs/elf/seed/*; the guest's own branches are left alone.
+vm_seed_repo() {
+	local name=$1 src=$2 dest=$3 head
+	head=$(git -C "$src" symbolic-ref --short HEAD)
+	git -C "$src" bundle create - --branches 2>/dev/null |
+		vm_ssh "$name" "set -e; f=/tmp/elfspike-seed.\$\$.bundle; cat >\"\$f\"
+			if [ -d '$dest/.git' ]; then
+				git -C '$dest' fetch -q \"\$f\" '+refs/heads/*:refs/elf/seed/*'
+			else
+				git init -q '$dest'
+				git -C '$dest' fetch -q --update-head-ok \"\$f\" '+refs/heads/*:refs/heads/*' '+refs/heads/*:refs/elf/seed/*'
+				git -C '$dest' checkout -q '$head'
+			fi
+			rm -f \"\$f\""
+}
+
+# vm_collect_repo NAME DEST SRC_REPO OUT — the git channel outward. The guest
+# writes `git bundle create -` of every branch commit it has beyond the seeded
+# tips to ssh stdout; the host saves it to OUT, runs `git bundle verify` in
+# SRC_REPO (which holds the prerequisites), and fetches the branches into
+# refs/guest/NAME/*. Fails, leaving no OUT, when the guest has nothing new.
+vm_collect_repo() {
+	local name=$1 dest=$2 src=$3 out=$4
+	if ! vm_ssh "$name" "git -C '$dest' bundle create -q - --branches --not --glob='refs/elf/seed/*'" >"$out.part"; then
+		rm -f "$out.part"
+		return 1
+	fi
+	mv "$out.part" "$out"
+	git -C "$src" bundle verify -q "$out" >/dev/null &&
+		git -C "$src" fetch -q "$out" "+refs/heads/*:refs/guest/$name/*"
 }
 
 # spike_cleanup — stop and delete every elfspike-* clone. For trap use.
