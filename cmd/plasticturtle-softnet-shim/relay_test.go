@@ -4,7 +4,9 @@ import (
 	"errors"
 	"io"
 	"net"
+	"os"
 	"sync"
+	"syscall"
 	"testing"
 
 	"github.com/kenkeiter/plasticturtle/internal/netfw"
@@ -269,5 +271,46 @@ func TestRelayReportsRealErrors(t *testing.T) {
 	var st stats
 	if err := relayFiltered(dst, newFakeLink([]byte("frame")), nil, &st); err == nil {
 		t.Fatal("write failure was swallowed")
+	}
+}
+
+// errFull is the error os.File.Write returns when a SOCK_DGRAM peer's receive
+// buffer is full on macOS.
+var errFull = &os.PathError{Op: "write", Path: "guest", Err: syscall.ENOBUFS}
+
+// TestRelayFullGuestLinkLosesFrameNotRelay: the guest not draining its end
+// costs the frames written meanwhile, never the relay.
+func TestRelayFullGuestLinkLosesFrameNotRelay(t *testing.T) {
+	world := newFakeLink([]byte("a"), []byte("b"))
+	guest := newFakeLink()
+	guest.writeErr = errFull
+	var st stats
+	if err := relayFiltered(guest, world, nil, &st); err != nil {
+		t.Fatalf("full guest link ended the relay: %v", err)
+	}
+	if st.frames.Load() != 2 || st.full.Load() != 2 {
+		t.Fatalf("stats frames=%d full=%d, want 2 and 2", st.frames.Load(), st.full.Load())
+	}
+}
+
+// TestRelayFullGuestLinkOnReply: a denied-query answer that cannot be written
+// back to the guest is lost, and the egress direction keeps forwarding.
+func TestRelayFullGuestLinkOnReply(t *testing.T) {
+	guest := newFakeLink([]byte("denied-query"), []byte("other"))
+	guest.writeErr = errFull
+	world := newFakeLink()
+	var st stats
+	decide := func(f []byte) netfw.Verdict {
+		if string(f) == "denied-query" {
+			return netfw.Verdict{Action: netfw.Reply, ReplacementFrame: []byte("NXDOMAIN")}
+		}
+		return netfw.Verdict{Action: netfw.Pass}
+	}
+	if err := relayFiltered(world, guest, decide, &st); err != nil {
+		t.Fatalf("full guest link ended the relay: %v", err)
+	}
+	framesEqual(t, world.written(), "other")
+	if st.full.Load() != 1 {
+		t.Fatalf("full=%d, want 1", st.full.Load())
 	}
 }

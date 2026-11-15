@@ -129,10 +129,10 @@ func run(lg *logger) error {
 		lg.printf("closing vmnet interface: %v", err)
 	}
 
-	lg.printf("shutdown (%s); egress frames=%d passed=%d dropped=%d rewrote=%d mac-dropped=%d; ingress frames=%d passed=%d dropped=%d rewrote=%d",
+	lg.printf("shutdown (%s); egress frames=%d passed=%d dropped=%d rewrote=%d mac-dropped=%d full=%d; ingress frames=%d passed=%d dropped=%d rewrote=%d full=%d",
 		reason,
-		egress.frames.Load(), egress.passed.Load(), egress.dropped.Load(), egress.rewrote.Load(), egress.macDropped.Load(),
-		ingress.frames.Load(), ingress.passed.Load(), ingress.dropped.Load(), ingress.rewrote.Load())
+		egress.frames.Load(), egress.passed.Load(), egress.dropped.Load(), egress.rewrote.Load(), egress.macDropped.Load(), egress.full.Load(),
+		ingress.frames.Load(), ingress.passed.Load(), ingress.dropped.Load(), ingress.rewrote.Load(), ingress.full.Load())
 	return nil
 }
 
@@ -246,9 +246,9 @@ func logStats(lg *logger, egress, ingress *stats, stop <-chan struct{}) {
 		case <-stop:
 			return
 		case <-t.C:
-			lg.printf("egress frames=%d dropped=%d rewrote=%d mac-dropped=%d | ingress frames=%d dropped=%d rewrote=%d",
-				egress.frames.Load(), egress.dropped.Load(), egress.rewrote.Load(), egress.macDropped.Load(),
-				ingress.frames.Load(), ingress.dropped.Load(), ingress.rewrote.Load())
+			lg.printf("egress frames=%d dropped=%d rewrote=%d mac-dropped=%d full=%d | ingress frames=%d dropped=%d rewrote=%d full=%d",
+				egress.frames.Load(), egress.dropped.Load(), egress.rewrote.Load(), egress.macDropped.Load(), egress.full.Load(),
+				ingress.frames.Load(), ingress.dropped.Load(), ingress.rewrote.Load(), ingress.full.Load())
 		}
 	}
 }

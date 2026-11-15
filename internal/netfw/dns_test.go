@@ -2,6 +2,7 @@ package netfw
 
 import (
 	"net/netip"
+	"strings"
 	"testing"
 
 	"golang.org/x/net/dns/dnsmessage"
@@ -132,11 +133,21 @@ func TestFilterDropsMalformedDNSEgress(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	update, err := (&dnsmessage.Message{
+		Header: dnsmessage.Header{ID: 5, OpCode: 5},
+		Questions: []dnsmessage.Question{
+			{Name: dnsmessage.MustNewName("github.com."), Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET},
+		},
+	}).Pack()
+	if err != nil {
+		t.Fatal(err)
+	}
 	cases := map[string][]byte{
-		"garbage":       []byte("not a dns message"),
-		"response bit":  dnsResponseA(t, 5, "github.com", nil),
-		"two questions": twoQ,
-		"truncated":     func() []byte { b := dnsQuery(t, 5, "github.com"); return b[:12] }(),
+		"non-query opcode": update,
+		"garbage":          []byte("not a dns message"),
+		"response bit":     dnsResponseA(t, 5, "github.com", nil),
+		"two questions":    twoQ,
+		"truncated":        func() []byte { b := dnsQuery(t, 5, "github.com"); return b[:12] }(),
 	}
 	for name, payload := range cases {
 		q := udpFrame(guestMAC, gwMAC, guestIP, gwIP, 34000, dnsPort, payload)
@@ -161,5 +172,24 @@ func TestFilterDropsNonDNSFromResolverPort(t *testing.T) {
 	query := udpFrame(gwMAC, guestMAC, gwIP, guestIP, dnsPort, 34000, dnsQuery(t, 1, "github.com"))
 	if v := f.IngressToGuest(query); v.Action != Drop {
 		t.Fatalf("query (not response) from resolver :53 = %v, want Drop", v.Action)
+	}
+}
+
+// A guest chooses the bytes of the names it asks about, and a denial becomes a
+// line of a log a person tails, so the name must not reach it raw.
+func TestFilterQuotesDeniedNameInReason(t *testing.T) {
+	f, _, denials := newTestFilter(t, "github.com")
+	learnInfra(t, f)
+	q := udpFrame(guestMAC, gwMAC, guestIP, gwIP, 34000, dnsPort, dnsQuery(t, 7, "evil\nFAKE LINE.example.com"))
+	if v := f.EgressFromGuest(q); v.Action != Reply {
+		t.Fatalf("denied query = %v, want Reply", v.Action)
+	}
+	if len(*denials) == 0 {
+		t.Fatal("a denied query should report a denial")
+	}
+	for _, d := range *denials {
+		if strings.Contains(d, "\n") {
+			t.Fatalf("denial carries a raw newline: %q", d)
+		}
 	}
 }

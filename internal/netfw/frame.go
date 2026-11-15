@@ -251,13 +251,14 @@ type dnsRequest struct {
 }
 
 // parseDNSQuery decodes a DNS message the guest is sending and accepts it only
-// as a query (response bit clear) carrying exactly one question. That is the
-// shape every stub resolver sends; anything else is refused so the name the
-// policy checks is the only name the message asks about.
+// as a standard query (response bit clear, opcode QUERY) carrying exactly one
+// question. That is the shape every stub resolver sends; anything else — an
+// UPDATE, NOTIFY, STATUS or IQUERY included — is refused so the name the policy
+// checks is the only name the message asks about.
 func parseDNSQuery(payload []byte) (dnsRequest, bool) {
 	var p dnsmessage.Parser
 	hdr, err := p.Start(payload)
-	if err != nil || hdr.Response {
+	if err != nil || hdr.Response || hdr.OpCode != 0 {
 		return dnsRequest{}, false
 	}
 	qs, err := p.AllQuestions()

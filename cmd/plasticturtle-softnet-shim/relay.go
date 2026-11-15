@@ -7,6 +7,7 @@ import (
 	"os"
 	"sync"
 	"sync/atomic"
+	"syscall"
 
 	"github.com/kenkeiter/plasticturtle/internal/netfw"
 )
@@ -72,6 +73,7 @@ type stats struct {
 	dropped    atomic.Int64
 	rewrote    atomic.Int64 // Replace and Reply verdicts
 	macDropped atomic.Int64 // subset of dropped: wrong source MAC
+	full       atomic.Int64 // writes lost because the destination's buffer was full
 }
 
 // relayFiltered copies frames from src to dst, applying decide to each. A
@@ -82,9 +84,17 @@ type stats struct {
 // When both directions can write to one end, that end must serialize writes;
 // see serialWriter.
 //
-// It returns when src closes (nil) or either side errors. A nil decide is a pure
-// pass-through (used for the open policy), which keeps the fast path free of the
-// filter entirely.
+// A write that fails with ENOBUFS is a lost frame, not a failed link: macOS
+// fails a write to a SOCK_DGRAM socket whose peer's receive buffer is full at
+// once rather than blocking, so a guest that briefly stops draining its end
+// would otherwise cost it the network for the rest of the VM's life. The frame
+// is counted in st.full and the relay carries on, with no retry — the write is
+// made under serialWriter's lock, and waiting there would stall the other
+// direction. TCP and the guest's resolver recover from a lost frame.
+//
+// It returns when src closes (nil), a read fails, or a write fails for any other
+// reason. A nil decide is a pure pass-through (used for the open policy), which
+// keeps the fast path free of the filter entirely.
 func relayFiltered(dst, src frameConn, decide verdictFunc, st *stats) error {
 	buf := make([]byte, max(src.MaxPacketSize(), maxFrame))
 	for {
@@ -111,10 +121,14 @@ func relayFiltered(dst, src frameConn, decide verdictFunc, st *stats) error {
 				st.passed.Add(1)
 			}
 			if werr := to.WriteFrame(out); werr != nil {
-				if isShutdown(werr) {
+				switch {
+				case errors.Is(werr, syscall.ENOBUFS):
+					st.full.Add(1)
+				case isShutdown(werr):
 					return nil
+				default:
+					return werr
 				}
-				return werr
 			}
 		}
 		if err != nil {

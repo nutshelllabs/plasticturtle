@@ -269,9 +269,9 @@ func (f *Filter) handleDNSQuery(v ipv4View) Verdict {
 	}
 	nx, err := buildNXDOMAIN(q.id, q.question)
 	if err != nil {
-		return f.deny("dropped DNS query for %s (not in allowlist)", q.name)
+		return f.deny("dropped DNS query for %q (not in allowlist)", q.name)
 	}
-	f.reportDeny("blocked DNS for %s (not in allowlist)", q.name)
+	f.reportDeny("blocked DNS for %q (not in allowlist)", q.name)
 	return Verdict{Action: Reply, ReplacementFrame: replyUDPPayload(v, nx), Reason: "nxdomain " + q.name}
 }
 
@@ -294,10 +294,10 @@ func (f *Filter) handleDNSResponse(v ipv4View) Verdict {
 	}
 	if !f.matcher.Match(resp.qname) {
 		if nx, ok := nxdomainFrame(v, payload); ok {
-			f.reportDeny("blocked DNS for %s (not in allowlist)", resp.qname)
+			f.reportDeny("blocked DNS for %q (not in allowlist)", resp.qname)
 			return Verdict{Action: Replace, ReplacementFrame: nx, Reason: "nxdomain " + resp.qname}
 		}
-		return f.deny("dropped unparse-rewritable DNS for %s", resp.qname)
+		return f.deny("dropped unparse-rewritable DNS for %q", resp.qname)
 	}
 	now := f.now()
 	f.mu.Lock()
