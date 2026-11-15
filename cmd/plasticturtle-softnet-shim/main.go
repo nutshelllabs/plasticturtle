@@ -87,7 +87,10 @@ func run(lg *logger) error {
 	lg.printf("vmnet interface: subnet=%s gateway=%s max-packet=%d mac-enforcement=%s",
 		subnet, link.Gateway(), link.MaxPacketSize(), macDesc)
 
-	filter, desc := buildFilter(lg)
+	filter, desc, err := buildFilter(os.Getenv("PT_NETFW_POLICY"), lg)
+	if err != nil {
+		return err
+	}
 	lg.printf("filter: %s", desc)
 
 	var egress, ingress stats
@@ -107,7 +110,9 @@ func run(lg *logger) error {
 	signal.Notify(sigc, syscall.SIGINT, syscall.SIGTERM)
 	defer signal.Stop(sigc)
 
-	guest := datagramLink{os.Stdin} // the link Tart handed us
+	// The link Tart handed us. Both directions write to it (ingress forwards,
+	// egress answers denied DNS queries), so its writes are serialized.
+	guest := &serialWriter{frameConn: datagramLink{os.Stdin}}
 	errc := make(chan error, 2)
 	go func() { errc <- relayFiltered(link, guest, egressDecide, &egress) }()
 	go func() { errc <- relayFiltered(guest, link, ingressDecide, &ingress) }()
@@ -124,10 +129,10 @@ func run(lg *logger) error {
 		lg.printf("closing vmnet interface: %v", err)
 	}
 
-	lg.printf("shutdown (%s); egress frames=%d passed=%d dropped=%d rewrote=%d mac-dropped=%d; ingress frames=%d passed=%d dropped=%d rewrote=%d",
+	lg.printf("shutdown (%s); egress frames=%d passed=%d dropped=%d rewrote=%d mac-dropped=%d full=%d; ingress frames=%d passed=%d dropped=%d rewrote=%d full=%d",
 		reason,
-		egress.frames.Load(), egress.passed.Load(), egress.dropped.Load(), egress.rewrote.Load(), egress.macDropped.Load(),
-		ingress.frames.Load(), ingress.passed.Load(), ingress.dropped.Load(), ingress.rewrote.Load())
+		egress.frames.Load(), egress.passed.Load(), egress.dropped.Load(), egress.rewrote.Load(), egress.macDropped.Load(), egress.full.Load(),
+		ingress.frames.Load(), ingress.passed.Load(), ingress.dropped.Load(), ingress.rewrote.Load(), ingress.full.Load())
 	return nil
 }
 
@@ -198,31 +203,36 @@ func parseVMMAC(argv []string) (net.HardwareAddr, error) {
 	return mac, nil
 }
 
-// buildFilter reads the policy file named by PT_NETFW_POLICY and returns a
-// Filter, or (nil, reason) for pass-through. A policy that is absent, open, or
-// unreadable yields pass-through: this binary never fails a boot over its own
-// filtering, it only ever adds restriction when explicitly and correctly asked.
-func buildFilter(lg *logger) (*netfw.Filter, string) {
-	path := os.Getenv("PT_NETFW_POLICY")
+// buildFilter reads the policy file at path (PT_NETFW_POLICY) and returns a
+// Filter, or a nil Filter for pass-through. An empty path, or a document whose
+// policy is "open", is pass-through. Anything else that is not a valid
+// "restricted" document — unreadable, invalid, or naming an unknown policy — is
+// an error, and the shim exits non-zero so tart's boot fails: a policy was
+// asked for, and relaying unfiltered would silently drop it.
+func buildFilter(path string, lg *logger) (*netfw.Filter, string, error) {
 	if path == "" {
-		return nil, "pass-through (no PT_NETFW_POLICY)"
+		return nil, "pass-through (no PT_NETFW_POLICY)", nil
 	}
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		return nil, fmt.Sprintf("pass-through (policy unreadable: %v)", err)
+		return nil, "", fmt.Errorf("PT_NETFW_POLICY: policy unreadable: %w", err)
 	}
 	doc, err := netfw.ParsePolicy(raw)
 	if err != nil {
-		return nil, fmt.Sprintf("pass-through (policy invalid: %v)", err)
+		return nil, "", fmt.Errorf("PT_NETFW_POLICY %s: %w", path, err)
 	}
-	if !doc.Restricted() {
-		return nil, fmt.Sprintf("pass-through (policy %q)", doc.Policy)
+	switch doc.Policy {
+	case "open":
+		return nil, `pass-through (policy "open")`, nil
+	case "restricted":
+	default:
+		return nil, "", fmt.Errorf("PT_NETFW_POLICY %s: unknown policy %q (want \"open\" or \"restricted\")", path, doc.Policy)
 	}
 	f := netfw.New(netfw.Config{
 		Allow:  doc.Allow,
 		OnDeny: func(reason string) { lg.printf("DENY %s", reason) },
 	})
-	return f, fmt.Sprintf("restricted, %d allow patterns", len(doc.Allow))
+	return f, fmt.Sprintf("restricted, %d allow patterns", len(doc.Allow)), nil
 }
 
 func logStats(lg *logger, egress, ingress *stats, stop <-chan struct{}) {
@@ -236,9 +246,9 @@ func logStats(lg *logger, egress, ingress *stats, stop <-chan struct{}) {
 		case <-stop:
 			return
 		case <-t.C:
-			lg.printf("egress frames=%d dropped=%d rewrote=%d mac-dropped=%d | ingress frames=%d dropped=%d rewrote=%d",
-				egress.frames.Load(), egress.dropped.Load(), egress.rewrote.Load(), egress.macDropped.Load(),
-				ingress.frames.Load(), ingress.dropped.Load(), ingress.rewrote.Load())
+			lg.printf("egress frames=%d dropped=%d rewrote=%d mac-dropped=%d full=%d | ingress frames=%d dropped=%d rewrote=%d full=%d",
+				egress.frames.Load(), egress.dropped.Load(), egress.rewrote.Load(), egress.macDropped.Load(), egress.full.Load(),
+				ingress.frames.Load(), ingress.dropped.Load(), ingress.rewrote.Load(), ingress.full.Load())
 		}
 	}
 }

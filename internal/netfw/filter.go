@@ -24,12 +24,17 @@ const (
 	Pass Action = iota
 	// Drop discards the frame.
 	Drop
-	// Replace forwards ReplacementFrame instead of the original.
+	// Replace forwards ReplacementFrame instead of the original, in the same
+	// direction.
 	Replace
+	// Reply discards the original and sends ReplacementFrame back toward the
+	// frame's sender instead. It is how a DNS query for a disallowed name is
+	// answered locally (NXDOMAIN) without the query ever leaving the shim.
+	Reply
 )
 
-// Verdict is what Filter returns for a frame: an action and, for Replace, the
-// substitute bytes. A short Reason is attached to denials for logging.
+// Verdict is what Filter returns for a frame: an action and, for Replace or
+// Reply, the substitute bytes. A short Reason is attached to denials for logging.
 type Verdict struct {
 	Action           Action
 	ReplacementFrame []byte
@@ -55,7 +60,8 @@ type Filter struct {
 	// SSH control channel and port forwards from these addresses, so traffic
 	// with them is not subject to the domain policy: ingress from infra always
 	// passes, egress to infra passes only as reply traffic (TCP ACK set) so the
-	// guest still cannot initiate connections to host services.
+	// guest still cannot initiate connections to host services. It is also the
+	// only place DNS may go: the host's resolver lives here.
 	infra map[netip.Addr]struct{}
 
 	// onDeny, if set, is called (without the lock held) with a short reason each
@@ -96,8 +102,10 @@ func New(cfg Config) *Filter {
 //   - ARP is passed (link-layer address resolution, not egress).
 //   - IPv6 is dropped: pins are IPv4-only, so passing IPv6 would be an
 //     unfiltered path around the whole policy.
-//   - DNS to any resolver is passed so the guest can resolve names; the answers
-//     are what IngressToGuest pins on.
+//   - DNS (anything to port 53) is handled by handleDNSQuery: only a UDP,
+//     single-question query to an infra address for an allowed name passes.
+//     A query for a disallowed name is answered locally with NXDOMAIN (Reply)
+//     and never leaves; everything else to port 53 is dropped.
 //   - DHCP is passed to broadcast or to known infrastructure so the guest keeps
 //     its lease. Unicast "DHCP" to arbitrary hosts is dropped: allowing it would
 //     let the guest open a NAT mapping to a colluding server whose forged reply
@@ -122,16 +130,13 @@ func (f *Filter) EgressFromGuest(frame []byte) Verdict {
 	}
 	if sp, dp, ok := v.l4Ports(); ok {
 		if dp == dnsPort {
-			return pass // outbound query; pinning happens on the reply
+			return f.handleDNSQuery(v)
 		}
 		if isDHCP(sp, dp) {
 			if isLimitedBroadcast(v.dst) {
 				return pass
 			}
-			f.mu.Lock()
-			_, toInfra := f.infra[v.dst.Unmap()]
-			f.mu.Unlock()
-			if toInfra {
+			if f.isInfra(v.dst) {
 				return pass // unicast renewal to the known DHCP server
 			}
 			return f.deny("blocked DHCP-port egress to non-infrastructure %s", v.dst)
@@ -157,10 +162,13 @@ func (f *Filter) EgressFromGuest(frame []byte) Verdict {
 //     router/DNS/server-identifier addresses, which become the infra set. Only
 //     ingress is snooped, and egress DHCP is restricted to broadcast/infra, so
 //     the only party who can populate the set is the host's own DHCP server.
-//   - A DNS response for an allowed name has its A records pinned, then passes.
-//   - A DNS response for a disallowed name is replaced with NXDOMAIN. This runs
-//     before the infra check: the host's resolver lives at an infra address,
-//     and its answers must still be policy-filtered.
+//   - A frame from port 53 of an infra address is the host resolver's answer
+//     and goes to handleDNSResponse: an allowed name's A records are pinned,
+//     a disallowed name's answer is replaced with NXDOMAIN, and anything that
+//     is not a parseable UDP DNS response is dropped. This runs before the
+//     general infra pass so the resolver's answers are still policy-filtered.
+//     Port 53 from any other address is not DNS to the filter at all: it falls
+//     through to the pin check, so a foreign resolver's answers pin nothing.
 //   - Anything from an infra address passes: it is the host side of pt's SSH
 //     control channel and port forwards.
 //   - Any other IPv4 frame passes only if its source is already pinned (it is
@@ -183,7 +191,7 @@ func (f *Filter) IngressToGuest(frame []byte) Verdict {
 			f.snoopDHCPReply(v)
 			return pass
 		}
-		if sp == dnsPort {
+		if sp == dnsPort && f.isInfra(v.src) {
 			return f.handleDNSResponse(v)
 		}
 	}
@@ -228,25 +236,68 @@ func (f *Filter) snoopDHCPReply(v ipv4View) {
 	}
 }
 
-// handleDNSResponse pins allowed answers or rewrites disallowed ones. A response
-// whose UDP payload cannot be parsed is passed through unchanged: it may be a
-// legitimate reply the parser simply does not model, and the pin table is still
-// the gate on any resulting connection.
+// handleDNSQuery rules on a guest frame to port 53. DNS goes only to the host's
+// resolver, over UDP, one question at a time, and only for allowed names:
+//
+//   - Non-UDP (DNS over TCP, the truncated-answer fallback) is dropped: a TCP
+//     stream to :53 is a two-way channel the name check cannot see into.
+//   - UDP to a non-infra address is dropped: an out-of-band resolver could
+//     answer with any address, or carry data in the query itself.
+//   - A payload that is not a single-question query is dropped, so the name
+//     the policy checks is the only name the query carries.
+//   - A disallowed name is answered at once with a locally built NXDOMAIN sent
+//     back to the guest (Reply). The query never leaves the shim, so it cannot
+//     carry data to that name's authoritative server, and the guest does not
+//     wait out a timeout per denied name.
+func (f *Filter) handleDNSQuery(v ipv4View) Verdict {
+	if v.proto != protoUDP {
+		return f.deny("blocked non-UDP DNS egress to %s", v.dst)
+	}
+	if !f.isInfra(v.dst) {
+		return f.deny("blocked DNS to non-infrastructure resolver %s", v.dst)
+	}
+	payload, ok := v.udpPayload()
+	if !ok {
+		return f.deny("dropped undecodable DNS egress to %s", v.dst)
+	}
+	q, ok := parseDNSQuery(payload)
+	if !ok {
+		return f.deny("dropped malformed DNS query to %s", v.dst)
+	}
+	if f.matcher.Match(q.name) {
+		return pass // pinning happens on the answer
+	}
+	nx, err := buildNXDOMAIN(q.id, q.question)
+	if err != nil {
+		return f.deny("dropped DNS query for %q (not in allowlist)", q.name)
+	}
+	f.reportDeny("blocked DNS for %q (not in allowlist)", q.name)
+	return Verdict{Action: Reply, ReplacementFrame: replyUDPPayload(v, nx), Reason: "nxdomain " + q.name}
+}
+
+// handleDNSResponse rules on a frame from the host resolver (port 53 of an
+// infra address): it pins allowed answers and rewrites disallowed ones. Only
+// this path pins addresses. Anything that is not a parseable UDP response is
+// dropped — the resolver has no business sending it, and passing it would make
+// the resolver's address a blind spot in the filter.
+//
+// A disallowed answer should not arise, since such queries never leave the
+// shim; it is still rewritten in case the resolver volunteers one.
 func (f *Filter) handleDNSResponse(v ipv4View) Verdict {
 	payload, ok := v.udpPayload()
 	if !ok {
-		return pass
+		return f.deny("dropped non-UDP or undecodable ingress from resolver %s:53", v.src)
 	}
 	resp := parseDNSResponse(payload)
 	if !resp.ok {
-		return pass
+		return f.deny("dropped unparseable DNS response from %s", v.src)
 	}
 	if !f.matcher.Match(resp.qname) {
 		if nx, ok := nxdomainFrame(v, payload); ok {
-			f.reportDeny("blocked DNS for %s (not in allowlist)", resp.qname)
+			f.reportDeny("blocked DNS for %q (not in allowlist)", resp.qname)
 			return Verdict{Action: Replace, ReplacementFrame: nx, Reason: "nxdomain " + resp.qname}
 		}
-		return f.deny("dropped unparse-rewritable DNS for %s", resp.qname)
+		return f.deny("dropped unparse-rewritable DNS for %q", resp.qname)
 	}
 	now := f.now()
 	f.mu.Lock()
@@ -268,6 +319,14 @@ func clampTTL(ttlSeconds uint32) time.Duration {
 		return maxPinTTL
 	}
 	return d
+}
+
+// isInfra reports whether ip is a known host infrastructure address.
+func (f *Filter) isInfra(ip netip.Addr) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	_, ok := f.infra[ip.Unmap()]
+	return ok
 }
 
 // PinnedCount reports the number of live pins, for tests and metrics.

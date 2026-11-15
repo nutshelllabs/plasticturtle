@@ -243,6 +243,31 @@ func parseDNSResponse(payload []byte) dnsResponse {
 	return res
 }
 
+// dnsRequest is a parsed single-question DNS query.
+type dnsRequest struct {
+	id       uint16
+	name     string
+	question dnsmessage.Question
+}
+
+// parseDNSQuery decodes a DNS message the guest is sending and accepts it only
+// as a standard query (response bit clear, opcode QUERY) carrying exactly one
+// question. That is the shape every stub resolver sends; anything else — an
+// UPDATE, NOTIFY, STATUS or IQUERY included — is refused so the name the policy
+// checks is the only name the message asks about.
+func parseDNSQuery(payload []byte) (dnsRequest, bool) {
+	var p dnsmessage.Parser
+	hdr, err := p.Start(payload)
+	if err != nil || hdr.Response || hdr.OpCode != 0 {
+		return dnsRequest{}, false
+	}
+	qs, err := p.AllQuestions()
+	if err != nil || len(qs) != 1 {
+		return dnsRequest{}, false
+	}
+	return dnsRequest{id: hdr.ID, name: trimDot(qs[0].Name.String()), question: qs[0]}, true
+}
+
 // buildNXDOMAIN packs a minimal NXDOMAIN response echoing the request's ID and
 // question. It is used to answer disallowed names so the guest's resolver gets
 // an authoritative-looking negative answer instead of silence.

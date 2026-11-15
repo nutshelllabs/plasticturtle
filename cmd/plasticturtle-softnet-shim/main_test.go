@@ -2,6 +2,8 @@ package main
 
 import (
 	"net"
+	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -93,4 +95,45 @@ func TestHasSourceMAC(t *testing.T) {
 	if hasSourceMAC(ethFrame(mac, "x")[:12], mac) {
 		t.Fatal("frame with a truncated ethernet header accepted")
 	}
+}
+
+// A policy that is unset or explicitly open is pass-through; restricted builds
+// a filter.
+func TestBuildFilterPassThroughAndRestricted(t *testing.T) {
+	lg := newLogger("")
+	if f, _, err := buildFilter("", lg); f != nil || err != nil {
+		t.Fatalf("unset: filter=%v err=%v, want pass-through", f, err)
+	}
+	if f, _, err := buildFilter(writePolicy(t, `{"policy":"open"}`), lg); f != nil || err != nil {
+		t.Fatalf("open: filter=%v err=%v, want pass-through", f, err)
+	}
+	if f, _, err := buildFilter(writePolicy(t, `{"policy":"restricted","allow":["github.com"]}`), lg); f == nil || err != nil {
+		t.Fatalf("restricted: filter=%v err=%v, want a filter", f, err)
+	}
+}
+
+// A policy that was asked for but cannot be honored fails the shim — and with
+// it tart's boot — rather than relaying unfiltered.
+func TestBuildFilterRefusesBadPolicy(t *testing.T) {
+	lg := newLogger("")
+	for name, path := range map[string]string{
+		"unreadable":     filepath.Join(t.TempDir(), "missing.json"),
+		"invalid json":   writePolicy(t, `{"policy":`),
+		"unknown field":  writePolicy(t, `{"policy":"restricted","alow":["x"]}`),
+		"unknown policy": writePolicy(t, `{"policy":"strict"}`),
+		"empty policy":   writePolicy(t, `{}`),
+	} {
+		if f, _, err := buildFilter(path, lg); err == nil || f != nil {
+			t.Errorf("%s: filter=%v err=%v, want an error", name, f, err)
+		}
+	}
+}
+
+func writePolicy(t *testing.T, body string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "policy.json")
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
 }

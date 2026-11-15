@@ -22,8 +22,19 @@ func newTestFilter(t *testing.T, allow ...string) (*Filter, *time.Time, *[]strin
 	return f, &now, &denials
 }
 
+// learnInfra feeds f the DHCP ACK that names the gateway as router, DNS server
+// and server identifier — what a guest sees at boot — so the gateway is infra.
+func learnInfra(t *testing.T, f *Filter) {
+	t.Helper()
+	ack := udpFrame(gwMAC, guestMAC, gwIP, guestIP, 67, 68, dhcpAckPayload(gwIP, gwIP, gwIP))
+	if v := f.IngressToGuest(ack); v.Action != Pass {
+		t.Fatalf("DHCP ACK ingress = %v, want Pass", v.Action)
+	}
+}
+
 func TestFilterPinsAllowedDNSThenPermitsTCP(t *testing.T) {
 	f, _, _ := newTestFilter(t, "github.com")
+	learnInfra(t, f)
 	serverIP := netip.MustParseAddr("140.82.113.4")
 
 	// Guest asks for github.com — outbound query passes.
@@ -60,6 +71,7 @@ func TestFilterPinsAllowedDNSThenPermitsTCP(t *testing.T) {
 
 func TestFilterRewritesDisallowedDNSToNXDOMAIN(t *testing.T) {
 	f, _, denials := newTestFilter(t, "github.com")
+	learnInfra(t, f)
 	badIP := netip.MustParseAddr("203.0.113.9")
 	resp := udpFrame(gwMAC, guestMAC, gwIP, guestIP, dnsPort, 34000,
 		dnsResponseA(t, 7, "tracker.evil.com", []arec{{ip: badIP, ttl: 300}}))
@@ -105,23 +117,30 @@ func TestFilterRewritesDisallowedDNSToNXDOMAIN(t *testing.T) {
 
 func TestFilterChecksumsAreValid(t *testing.T) {
 	f, _, _ := newTestFilter(t, "github.com")
+	learnInfra(t, f)
 	resp := udpFrame(gwMAC, guestMAC, gwIP, guestIP, dnsPort, 34000,
 		dnsResponseA(t, 7, "tracker.evil.com", nil))
 	v := f.IngressToGuest(resp)
 	if v.Action != Replace {
 		t.Fatalf("want Replace, got %v", v.Action)
 	}
-	rv, ok := parseIPv4(v.ReplacementFrame)
+	assertChecksums(t, v.ReplacementFrame)
+}
+
+// assertChecksums fails unless frame's IPv4 header and UDP checksums verify.
+func assertChecksums(t *testing.T, frame []byte) {
+	t.Helper()
+	rv, ok := parseIPv4(frame)
 	if !ok {
-		t.Fatal("replacement not parseable")
+		t.Fatal("frame not parseable")
 	}
 	// IPv4 header checksum over the header must be zero (valid).
-	ip := v.ReplacementFrame[ethHeaderLen:]
+	ip := frame[ethHeaderLen:]
 	if s := onesComplementSum(ip[:rv.ihl]); s != 0 {
 		t.Fatalf("IPv4 header checksum invalid: residual %#04x", s)
 	}
 	// UDP checksum over pseudo-header + UDP must be zero.
-	udp := v.ReplacementFrame[rv.l4:]
+	udp := frame[rv.l4:]
 	var pseudo [12]byte
 	copy(pseudo[0:4], ip[12:16])
 	copy(pseudo[4:8], ip[16:20])
@@ -164,6 +183,7 @@ func TestFilterPassesARPAndDHCP(t *testing.T) {
 
 func TestFilterPinExpiresThenReblocks(t *testing.T) {
 	f, now, _ := newTestFilter(t, "github.com")
+	learnInfra(t, f)
 	serverIP := netip.MustParseAddr("140.82.113.4")
 	resp := udpFrame(gwMAC, guestMAC, gwIP, guestIP, dnsPort, 34000,
 		dnsResponseA(t, 1, "github.com", []arec{{ip: serverIP, ttl: 60}}))

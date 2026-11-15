@@ -39,6 +39,19 @@ func onesComplementSum(bs ...[]byte) uint16 {
 // with the IPv4 total-length, IPv4 header checksum, UDP length, and UDP checksum
 // all recomputed. The original frame is not modified. v must be a UDP view.
 func rewriteDNSPayload(v ipv4View, newPayload []byte) []byte {
+	return buildUDPFrame(v, newPayload, false)
+}
+
+// replyUDPPayload is rewriteDNSPayload for an answer travelling back to v's
+// sender: Ethernet addresses, IPv4 addresses and UDP ports are swapped, so the
+// frame reaches the guest as if from the address it queried.
+func replyUDPPayload(v ipv4View, newPayload []byte) []byte {
+	return buildUDPFrame(v, newPayload, true)
+}
+
+// buildUDPFrame copies v's headers around newPayload, optionally reversing the
+// frame's direction, and recomputes every length and checksum.
+func buildUDPFrame(v ipv4View, newPayload []byte, reverse bool) []byte {
 	ipStart := ethHeaderLen
 	udpStart := v.l4
 	newUDPLen := 8 + len(newPayload)
@@ -50,12 +63,21 @@ func rewriteDNSPayload(v ipv4View, newPayload []byte) []byte {
 	copy(out[udpStart+8:], newPayload)
 
 	ip := out[ipStart:]
+	udp := out[udpStart:]
+	if reverse {
+		copy(out[0:6], v.frame[6:12])
+		copy(out[6:12], v.frame[0:6])
+		copy(ip[12:16], v.frame[ipStart+16:ipStart+20])
+		copy(ip[16:20], v.frame[ipStart+12:ipStart+16])
+		copy(udp[0:2], v.frame[udpStart+2:udpStart+4])
+		copy(udp[2:4], v.frame[udpStart:udpStart+2])
+	}
+
 	binary.BigEndian.PutUint16(ip[2:4], uint16(newTotalLen))
 	ip[10], ip[11] = 0, 0
 	sum := onesComplementSum(ip[:v.ihl])
 	binary.BigEndian.PutUint16(ip[10:12], sum)
 
-	udp := out[udpStart:]
 	binary.BigEndian.PutUint16(udp[4:6], uint16(newUDPLen))
 	udp[6], udp[7] = 0, 0
 	// UDP checksum covers a pseudo-header (src, dst, zero, proto, udp length)
