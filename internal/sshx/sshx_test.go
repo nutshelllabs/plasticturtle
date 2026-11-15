@@ -193,12 +193,24 @@ func TestProbeTCP(t *testing.T) {
 
 	// A closed port must fail well inside the probe timeout: the boot loop
 	// polls this and a probe that burns its whole budget would stall it.
-	start := time.Now()
-	if err := ProbeTCP(context.Background(), addr); err == nil {
-		t.Fatal("ProbeTCP succeeded against a closed port")
-	}
-	if elapsed := time.Since(start); elapsed >= ptcfg.TCPProbeTimeout {
-		t.Fatalf("ProbeTCP took %v against a closed port, want well under %v", elapsed, ptcfg.TCPProbeTimeout)
+	// Poll rather than probe once: a sibling parallel test that forks a
+	// child leaves it holding a copy of the listening fd until it execs, so
+	// the port can keep accepting for a few milliseconds after Close.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		start := time.Now()
+		err := ProbeTCP(context.Background(), addr)
+		elapsed := time.Since(start)
+		if err != nil {
+			if elapsed >= ptcfg.TCPProbeTimeout {
+				t.Fatalf("ProbeTCP took %v against a closed port, want well under %v", elapsed, ptcfg.TCPProbeTimeout)
+			}
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("ProbeTCP kept succeeding against a closed port")
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }
 

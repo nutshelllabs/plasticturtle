@@ -110,15 +110,11 @@ func TestForwardRoundTripsAndClosesInFlight(t *testing.T) {
 		t.Fatalf("read idle: %v", err)
 	}
 
-	addr := tun.Addr().String()
 	if err := tun.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
 
-	if probe, err := net.Dial("tcp", addr); err == nil {
-		probe.Close()
-		t.Fatalf("listener still accepting at %s after Close", addr)
-	}
+	requireListenerClosed(t, tun)
 
 	// EOF or a reset both mean the pipe was torn down; a timeout means Close
 	// stopped the listener and forgot the connections behind it.
@@ -238,6 +234,24 @@ func TestTunnelCloseIsIdempotentUnderConcurrency(t *testing.T) {
 	wg.Wait()
 }
 
+// requireListenerClosed asserts the tunnel's listener was closed by asking
+// the Go listener itself rather than re-dialing its port. A sibling parallel
+// test that forks a child (exec of infocmp, /bin/sh) leaves that child
+// holding a copy of the listening fd until it execs, so the kernel can keep
+// accepting on the port for a few milliseconds after Close. Accept on a
+// closed listener returns net.ErrClosed immediately, so this cannot hang.
+func requireListenerClosed(t *testing.T, tun *Tunnel) {
+	t.Helper()
+	conn, err := tun.ln.Accept()
+	if err == nil {
+		conn.Close()
+		t.Fatalf("listener still accepting at %s after Close", tun.Addr())
+	}
+	if !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("Accept after Close: got %v, want net.ErrClosed", err)
+	}
+}
+
 func TestClientCloseClosesTunnels(t *testing.T) {
 	t.Parallel()
 
@@ -248,15 +262,11 @@ func TestClientCloseClosesTunnels(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Forward: %v", err)
 	}
-	addr := tun.Addr().String()
 
 	if err := c.Close(); err != nil {
 		t.Fatalf("Client.Close: %v", err)
 	}
-	if probe, err := net.Dial("tcp", addr); err == nil {
-		probe.Close()
-		t.Fatalf("tunnel listener survived Client.Close")
-	}
+	requireListenerClosed(t, tun)
 	// Idempotent: the supervisor's teardown and a deferred close both reach it.
 	if err := c.Close(); err != nil {
 		t.Fatalf("second Client.Close: %v", err)
