@@ -11,7 +11,7 @@ Plastic Turtle is intended to allow you to [`--dangerously-skip-permissions`](ht
 You'll need some prerequisites! If you don't already have Tart installed, you're [gonna need it](https://tart.run/quick-start/)! You can grab Tart and get a macOS Tahoe base image by doing the following:
 
 ```sh
-$ brew install cirruslabs/cli/tart
+$ brew install openai/tools/tart
 $ tart clone ghcr.io/cirruslabs/macos-tahoe-base:latest tahoe-base
 # this is going to download a ~27GB macOS Tahoe base image; one sec...
 ```
