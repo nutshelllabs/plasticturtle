@@ -17,6 +17,11 @@
 # can find exactly the spike's clones: `tart list | grep elfspike-`.
 
 : "${SPIKE_IMAGE:=ghcr.io/cirruslabs/macos-golden-gate-base:latest}"
+SPIKE_BASE_IMAGE=ghcr.io/cirruslabs/macos-golden-gate-base:latest
+SPIKE_XCODE_IMAGE=ghcr.io/cirruslabs/macos-golden-gate-xcode:27.2
+# tart clone otherwise evicts least-recently-used OCI cache entries (the golden
+# images themselves) to make room. Never let it.
+export TART_NO_AUTO_PRUNE=1
 : "${SPIKE_STATE:=$HOME/.local/state/elf-tart-spike}"
 : "${SPIKE_SHIM_DIR:=$HOME/.local/state/plasticturtle/firewall}"
 : "${SPIKE_SUBNET:=192.168.252.0/24}"
@@ -47,6 +52,15 @@ vm_clone() {
 	case $name in elfspike-*) ;; *) die "vm name must start with elfspike-: $name" ;; esac
 	tart clone "$image" "$name"
 	mkdir -p "$(vmdir "$name")"
+}
+
+# spike_images_check — fail unless both golden images are still in tart's cache.
+spike_images_check() {
+	local i
+	for i in "$SPIKE_BASE_IMAGE" "$SPIKE_XCODE_IMAGE"; do
+		tart list --source oci --format json | jq -e --arg n "$i" 'any(.[]; .Name == $n)' >/dev/null ||
+			die "golden image missing from tart cache: $i"
+	done
 }
 
 # vm_policy NAME — write the shim's restricted policy for NAME and print its path.
@@ -189,6 +203,17 @@ vm_delete() {
 	vm_running "$1" && vm_stop "$1" 10
 	tart delete "$1"
 	rm -rf "$(vmdir "$1")"
+}
+
+# vm_push_repo NAME SRC_REPO DEST — send every ref of SRC_REPO into the guest
+# as a git bundle on ssh stdin, and fetch it into DEST (cloned on first use).
+vm_push_repo() {
+	local name=$1 src=$2 dest=$3
+	git -C "$src" bundle create - --all 2>/dev/null |
+		vm_ssh "$name" "set -e; cat >/tmp/elfspike-in.bundle
+			if [ -d '$dest/.git' ]; then git -C '$dest' fetch -q /tmp/elfspike-in.bundle '+refs/heads/*:refs/remotes/host/*'
+			else git clone -q /tmp/elfspike-in.bundle '$dest'; git -C '$dest' fetch -q /tmp/elfspike-in.bundle '+refs/heads/*:refs/remotes/host/*'; fi
+			rm -f /tmp/elfspike-in.bundle"
 }
 
 # spike_cleanup — stop and delete every elfspike-* clone. For trap use.
