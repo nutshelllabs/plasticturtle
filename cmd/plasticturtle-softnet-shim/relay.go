@@ -48,6 +48,20 @@ func (d datagramLink) WriteFrame(p []byte) error {
 
 func (d datagramLink) MaxPacketSize() int { return maxFrame }
 
+// serialWriter serializes WriteFrame on a frameConn that both relay directions
+// write to. The guest link is one: ingress forwards onto it, and egress writes
+// a Reply back onto it. Reads are left alone; only one direction reads each end.
+type serialWriter struct {
+	frameConn
+	mu sync.Mutex
+}
+
+func (s *serialWriter) WriteFrame(p []byte) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.frameConn.WriteFrame(p)
+}
+
 // verdictFunc is one direction's filter entry point.
 type verdictFunc func([]byte) netfw.Verdict
 
@@ -56,14 +70,17 @@ type stats struct {
 	frames     atomic.Int64
 	passed     atomic.Int64
 	dropped    atomic.Int64
-	rewrote    atomic.Int64
+	rewrote    atomic.Int64 // Replace and Reply verdicts
 	macDropped atomic.Int64 // subset of dropped: wrong source MAC
 }
 
 // relayFiltered copies frames from src to dst, applying decide to each. A
 // Replace verdict forwards the substitute frame in the same direction as the
-// original — netfw's only Replace is the NXDOMAIN answer that stands in for a
-// disallowed DNS response, which is already travelling toward the guest.
+// original (the NXDOMAIN that stands in for a disallowed DNS response, already
+// travelling toward the guest). A Reply verdict writes the substitute back onto
+// src instead (the NXDOMAIN answering a disallowed query, which never leaves).
+// When both directions can write to one end, that end must serialize writes;
+// see serialWriter.
 //
 // It returns when src closes (nil) or either side errors. A nil decide is a pure
 // pass-through (used for the open policy), which keeps the fast path free of the
@@ -75,7 +92,7 @@ func relayFiltered(dst, src frameConn, decide verdictFunc, st *stats) error {
 		if n > 0 {
 			frame := buf[:n]
 			st.frames.Add(1)
-			out := frame
+			out, to := frame, dst
 			if decide != nil {
 				switch v := decide(frame); v.Action {
 				case netfw.Drop:
@@ -84,13 +101,16 @@ func relayFiltered(dst, src frameConn, decide verdictFunc, st *stats) error {
 				case netfw.Replace:
 					st.rewrote.Add(1)
 					out = v.ReplacementFrame
+				case netfw.Reply:
+					st.rewrote.Add(1)
+					out, to = v.ReplacementFrame, src
 				default:
 					st.passed.Add(1)
 				}
 			} else {
 				st.passed.Add(1)
 			}
-			if werr := dst.WriteFrame(out); werr != nil {
+			if werr := to.WriteFrame(out); werr != nil {
 				if isShutdown(werr) {
 					return nil
 				}

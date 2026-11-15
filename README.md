@@ -522,8 +522,9 @@ network:
 Under `restricted`, egress is **default-deny**: a connection is allowed only to
 an address the guest learned by resolving a name on the allowlist. Everything
 else — a hardcoded IP, an out-of-band resolver, IPv6, a domain not listed — is
-dropped. Disallowed names resolve to `NXDOMAIN`, so tools fail fast and legibly
-instead of hanging. Nothing in the guest needs configuring: `curl`, `git`,
+dropped. DNS goes only to the gateway's resolver, over UDP. A lookup of a
+disallowed name is answered `NXDOMAIN` by the shim itself and never leaves the
+host, so tools fail fast and legibly instead of hanging. Nothing in the guest needs configuring: `curl`, `git`,
 package managers, and any other TCP client work transparently for allowed
 domains and simply cannot connect for the rest.
 
@@ -539,7 +540,9 @@ turtle setup     # copies the shim into place; sudo makes it setuid-root
 This is required only for `restricted` projects; `open` projects are untouched
 and need no setup. Re-run it after upgrading Plastic Turtle. A project whose policy is
 `restricted` **refuses to boot** if the shim is missing or misconfigured — the
-firewall fails closed rather than silently letting traffic through.
+firewall fails closed rather than silently letting traffic through. The shim
+itself fails the boot too if the policy file it is handed is unreadable,
+invalid, or names a policy other than `open` or `restricted`.
 
 ### How it works
 
@@ -568,11 +571,18 @@ raw vmnet clients a hardcoded `192.168.2.0/24`, a range plenty of LANs are on.
   for allowed domains.
 - **Shared CDN IPs are coarse.** An allowed and a disallowed domain served from
   the same IP are indistinguishable once pinned; the allow-set is by address.
-- **DNS itself is a residual channel.** The guest can still send queries to the
-  gateway resolver (that is how resolution works at all), so a determined agent
-  can exfiltrate small amounts of data by encoding it in DNS lookups. The
-  firewall restricts where the guest can *connect*, not what it can *ask to
-  resolve*.
+- **DNS goes only to the gateway resolver, over UDP.** Queries to any other
+  resolver, and DNS over TCP to anywhere, are dropped; only the gateway
+  resolver's answers pin addresses. Queries for names not on the allowlist are
+  answered `NXDOMAIN` inside the shim and never leave the host.
+- **DNS over TCP does not work.** A resolver that gets a truncated UDP answer
+  and retries over TCP gets nothing; in practice this only bites names with
+  very large record sets.
+- **DNS is still a small residual channel** through names that *do* match the
+  allowlist: a determined agent can encode data in lookups of
+  `<data>.allowed-suffix`, which the gateway resolver forwards upstream. This
+  matters most for wildcards such as `*.githubusercontent.com`; exact-host
+  entries leave little room.
 - **Subnet collisions.** If the sandbox's subnet ends up on the same range as
   your LAN, host connectivity breaks. It picks an unused range before boot to
   avoid it, and re-checks after boot: on a collision it refuses with an

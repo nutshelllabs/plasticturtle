@@ -11,10 +11,10 @@ import (
 // deliberately tiny, self-describing document: the shim runs in a security-
 // sensitive spot and should parse as little as possible.
 type PolicyDoc struct {
-	// Policy is "open" or "restricted". Anything else, or absence, is treated by
-	// the shim as open (pass-through) — a policy it cannot understand must not be
-	// silently enforced as if it were restrictive, nor trusted to be permissive;
-	// pt is responsible for writing a document the shim's version understands.
+	// Policy is "open" or "restricted". Anything else, or absence, makes the
+	// shim refuse to run (so tart's boot fails): a policy it cannot understand
+	// must not be trusted to be permissive. pt is responsible for writing a
+	// document the shim's version understands.
 	Policy string `json:"policy"`
 	// Allow is the normalized domain allowlist; meaningful only when restricted.
 	Allow []string `json:"allow,omitempty"`
@@ -29,9 +29,6 @@ func ParsePolicy(raw []byte) (*PolicyDoc, error) {
 	}
 	return &d, nil
 }
-
-// Restricted reports whether the document asks for filtering.
-func (d *PolicyDoc) Restricted() bool { return d != nil && d.Policy == "restricted" }
 
 // Marshal renders the document as indented JSON with a trailing newline.
 func (d *PolicyDoc) Marshal() ([]byte, error) {

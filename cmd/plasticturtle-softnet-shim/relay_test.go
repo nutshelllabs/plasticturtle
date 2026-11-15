@@ -147,6 +147,29 @@ func TestRelayIngressReplaceGoesToGuest(t *testing.T) {
 	}
 }
 
+// TestRelayEgressReplyGoesBackToGuest is the denied-query path: netfw answers a
+// disallowed DNS query on the guest->world direction, and the answer must go
+// back onto the guest link while nothing reaches the world.
+func TestRelayEgressReplyGoesBackToGuest(t *testing.T) {
+	guest := newFakeLink([]byte("denied-query"), []byte("other"))
+	world := newFakeLink()
+	var st stats
+	decide := func(f []byte) netfw.Verdict {
+		if string(f) == "denied-query" {
+			return netfw.Verdict{Action: netfw.Reply, ReplacementFrame: []byte("NXDOMAIN")}
+		}
+		return netfw.Verdict{Action: netfw.Pass}
+	}
+	if err := relayFiltered(world, guest, decide, &st); err != nil {
+		t.Fatal(err)
+	}
+	framesEqual(t, world.written(), "other")
+	framesEqual(t, guest.written(), "NXDOMAIN")
+	if st.rewrote.Load() != 1 || st.passed.Load() != 1 {
+		t.Fatalf("stats passed=%d rewrote=%d", st.passed.Load(), st.rewrote.Load())
+	}
+}
+
 // TestRelayReadBufferCoversLink asserts the read buffer follows the link's own
 // maximum when that exceeds the datagram-side constant, so a jumbo frame is
 // never rejected for not fitting.
