@@ -269,3 +269,43 @@ func TestBootFollowsTheGuestToItsRealAddress(t *testing.T) {
 		t.Fatalf("Run: %v", err)
 	}
 }
+
+// TestHeldBootWaitsUntilTheGuestRunsACommand: a real guest's second boot
+// completes the supervisor's handshake and then cannot serve a caller for
+// several seconds. `vm start` reports ready from the published state, so a held
+// boot must stay creating until a fresh connection has run a command.
+func TestHeldBootWaitsUntilTheGuestRunsACommand(t *testing.T) {
+	h := newHeldHarness(t, true)
+	var ready atomic.Bool
+	var probes atomic.Int32
+	h.srv.SetExecHandler(func(cmd string, _ io.Reader, _, _ io.Writer) int {
+		switch cmd {
+		case "true":
+			probes.Add(1)
+			if !ready.Load() {
+				return 1
+			}
+		case guestShutdownCommand:
+			_ = h.fake.Stop(context.Background(), h.instance, false)
+		}
+		return 0
+	})
+	h.start()
+
+	eventually(t, "a readiness probe", func() bool { return probes.Load() > 0 })
+	h.clk.BlockUntil(heldRunningWaiters + 1) // the probe's backoff sleep
+	if got := h.instanceState(); got != state.StateCreating {
+		t.Fatalf("state = %q while the guest cannot run a command, want creating", got)
+	}
+
+	ready.Store(true)
+	h.clk.Advance(time.Second)
+	h.heldRunning()
+	if len(h.log.withPrefix("guest not ready yet")) == 0 {
+		t.Error("the failed probe was not logged")
+	}
+	h.cancel()
+	if err := h.finish(); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+}

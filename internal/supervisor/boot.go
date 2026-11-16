@@ -142,7 +142,42 @@ func (r *run) boot(ctx, vmCtx context.Context) error {
 	}
 	r.sshc = cl
 
+	if r.held() {
+		if err := r.waitGuestReady(bootCtx, addr); err != nil {
+			return err
+		}
+	}
+
 	return r.openTunnels(ctx)
+}
+
+// waitGuestReady holds a held boot in creating until the guest passes the
+// check `vm get` reports as ready: a fresh dial and a command that runs.
+//
+// The supervisor's own connection is not that evidence. On a kept clone's
+// second boot a real guest completed the supervisor's handshake and then
+// stalled every further handshake for about ten seconds, so a caller told
+// ready by `vm start` could not reach it. Each attempt is bounded by
+// ptcfg.GuestProbeTimeout and retried on the ssh backoff until the boot ends.
+func (r *run) waitGuestReady(ctx context.Context, addr string) error {
+	backoff := ptcfg.SSHRetryInitial
+	for {
+		if err := r.bootInterrupted(ctx); err != nil {
+			return err
+		}
+		err := sshx.ProbeGuest(ctx, addr, r.d.Creds)
+		if err == nil {
+			r.logf("guest is ready: a fresh connection ran a command")
+			return nil
+		}
+		r.logf("guest not ready yet: %v", err)
+		if serr := r.sleep(ctx, backoff); serr != nil {
+			return fmt.Errorf("%w (last readiness probe: %v)", serr, err)
+		}
+		if backoff *= 2; backoff > ptcfg.SSHRetryMax {
+			backoff = ptcfg.SSHRetryMax
+		}
+	}
 }
 
 // watchChild turns the tart run child's exit into a teardown request.

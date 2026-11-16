@@ -8,6 +8,8 @@ import (
 	"io"
 
 	"golang.org/x/crypto/ssh"
+
+	"github.com/kenkeiter/plasticturtle/internal/ptcfg"
 )
 
 // run executes cmd on the guest without a PTY and returns its stdout.
@@ -85,4 +87,30 @@ func (c *Client) RunCommand(ctx context.Context, cmd string) (status int, err er
 		return exitErr.ExitStatus(), nil
 	}
 	return 0, fmt.Errorf("guest command: %w", err)
+}
+
+// ProbeGuest is the one definition of a held guest being ready: a fresh dial
+// to addr and a trivial command, both answered within ptcfg.GuestProbeTimeout.
+// It returns nil when the guest is ready and otherwise says which step failed.
+//
+// Nothing weaker counts. tart list calls a hung guest running, and on a real
+// guest's second boot sshd accepts TCP for several seconds before it completes
+// a handshake, so neither an open port nor an existing connection says that a
+// caller can run a command now.
+func ProbeGuest(ctx context.Context, addr string, creds Credentials) error {
+	ctx, cancel := context.WithTimeout(ctx, ptcfg.GuestProbeTimeout)
+	defer cancel()
+	cl, err := Dial(ctx, addr, creds)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = cl.Close() }()
+	status, err := cl.RunCommand(ctx, "true")
+	if err != nil {
+		return err
+	}
+	if status != 0 {
+		return fmt.Errorf("guest command %q exited %d", "true", status)
+	}
+	return nil
 }

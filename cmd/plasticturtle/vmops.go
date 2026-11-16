@@ -70,7 +70,9 @@ func openVMEnv() (*vmEnv, error) {
 		self:  self,
 		clk:   sys.RealClock(),
 		ready: func(ctx context.Context, ip string) bool {
-			return probeGuest(ctx, ip, creds)
+			// The same check the supervisor passes before it publishes a held
+			// instance running, so `ready` has one definition.
+			return sshx.ProbeGuest(ctx, net.JoinHostPort(ip, "22"), creds) == nil
 		},
 		terminate:  func(pid int) error { return syscall.Kill(pid, syscall.SIGTERM) },
 		verifyShim: func() error { return supervisor.VerifyShim(e.Store.ShimPath()) },
@@ -78,21 +80,6 @@ func openVMEnv() (*vmEnv, error) {
 			return tart.Version(ctx, "", sys.RealRunner())
 		},
 	}, nil
-}
-
-// probeGuest is `ready`: a fresh ssh dial and a trivial command, answered
-// within ptcfg.GuestProbeTimeout. tart list calls a hung guest running, so
-// nothing weaker counts.
-func probeGuest(ctx context.Context, ip string, creds sshx.Credentials) bool {
-	ctx, cancel := context.WithTimeout(ctx, ptcfg.GuestProbeTimeout)
-	defer cancel()
-	cl, err := sshx.Dial(ctx, net.JoinHostPort(ip, "22"), creds)
-	if err != nil {
-		return false
-	}
-	defer func() { _ = cl.Close() }()
-	status, err := cl.RunCommand(ctx, "true")
-	return err == nil && status == 0
 }
 
 // Output shapes. The json tags are the documented contract.

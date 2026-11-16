@@ -65,8 +65,11 @@ never omitted.
 ### `vm create --key K --config -`
 
 Validates the config on stdin and clones `image`. It boots the clone and waits
-until the supervisor's ssh connection to the guest is up. Then it returns,
-leaving the supervisor running detached.
+until the guest is ready: the supervisor's ssh connection is up, and a fresh
+ssh dial has run `true`, which is the check `vm get` reports as `ready`. Then it
+returns, leaving the supervisor running detached. `"ready": true` in this
+output means that check passed before the verb returned, so a command can be
+run at once.
 
 ```json
 {"key":"K","name":"pth-…","image":"…","state":"running","ip":"192.168.64.5","ready":true}
@@ -87,8 +90,9 @@ A key that already has a VM fails with `already_exists`.
 
 ### `vm start --key K [--config -]`
 
-Boots an existing stopped held clone, without cloning. Output is the same as
-`create`'s.
+Boots an existing stopped held clone, without cloning. It waits for the same
+readiness check as `create`, and its output is the same as `create`'s:
+`"ready": true` means a fresh ssh dial ran `true` before `start` returned.
 
 Without `--config` it reuses the config stored at create (or at the last
 start). With `--config`, `image` must be absent or equal to the VM's image
@@ -244,8 +248,10 @@ an error is one line on stderr.
 | `running` | `delete` | `stopping`, `stopped`, then (none) |
 
 - **create** writes the record (`creating`) and spawns the supervisor. The
-  supervisor clones, boots, waits for an address and for ssh, then publishes
-  `running`.
+  supervisor clones, boots, waits for an address and for ssh, then waits until
+  a fresh ssh dial runs `true` (the `ready` check), then publishes `running`.
+  A guest that never passes that check within the boot timeout is a failed
+  boot (`boot_failed`).
 - A **failed create** deletes the clone. The supervisor records `stopped` with
   `failure`, and `create` reads it, then removes the record.
 - **stop** sends the supervisor SIGTERM. The supervisor shuts the guest down
