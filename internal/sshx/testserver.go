@@ -20,8 +20,11 @@ type TestServer struct {
 	cfg *ssh.ServerConfig
 
 	mu    sync.Mutex
-	exec  func(cmd string, stdin io.Reader, stdout, stderr io.Writer) int
+	exec  func(*ExecCall) ExecEnd
 	conns map[net.Conn]struct{}
+	// acceptEnv, when non-nil, is the AcceptEnv list: env requests for other
+	// names are refused, as sshd refuses them.
+	acceptEnv map[string]bool
 	// Observers for the channel requests the exported handler signature
 	// cannot express. Tests use them to assert that a session negotiated the
 	// PTY it claims to, and to make pty-req fail on demand.
@@ -83,7 +86,7 @@ func newTestServerOn(ln net.Listener, creds Credentials) (*TestServer, error) {
 		cfg:    cfg,
 		conns:  map[net.Conn]struct{}{},
 		closed: make(chan struct{}),
-		exec:   func(string, io.Reader, io.Writer, io.Writer) int { return 0 },
+		exec:   func(*ExecCall) ExecEnd { return ExecEnd{} },
 	}
 	s.wg.Add(1)
 	go s.serve()
@@ -95,15 +98,60 @@ func (s *TestServer) Addr() string { return s.ln.Addr().String() }
 
 // SetExecHandler installs a handler invoked for each session command.
 func (s *TestServer) SetExecHandler(fn func(cmd string, stdin io.Reader, stdout, stderr io.Writer) int) {
+	s.SetExecCallHandler(func(c *ExecCall) ExecEnd {
+		return ExecEnd{Status: fn(c.Command, c.Stdin, c.Stdout, c.Stderr)}
+	})
+}
+
+// ExecCall is one session command as the server received it, with the env
+// requests it accepted.
+type ExecCall struct {
+	Command string
+	Env     map[string]string
+	Stdin   io.Reader
+	Stdout  io.Writer
+	Stderr  io.Writer
+}
+
+// ExecEnd is how the server ends a session: an exit-status, an exit-signal
+// when Signal is set, or, with Drop, closing the channel with neither.
+type ExecEnd struct {
+	Status     int
+	Signal     string
+	CoreDumped bool
+	Drop       bool
+}
+
+// SetExecCallHandler installs a handler that sees the session's env and
+// chooses how the session ends.
+func (s *TestServer) SetExecCallHandler(fn func(*ExecCall) ExecEnd) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.exec = fn
 }
 
-func (s *TestServer) handler() func(string, io.Reader, io.Writer, io.Writer) int {
+func (s *TestServer) handler() func(*ExecCall) ExecEnd {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.exec
+}
+
+// SetAcceptEnv makes the server accept env requests only for names, the way
+// sshd's AcceptEnv does, and refuse the rest. By default every one is
+// accepted.
+func (s *TestServer) SetAcceptEnv(names ...string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.acceptEnv = map[string]bool{}
+	for _, n := range names {
+		s.acceptEnv[n] = true
+	}
+}
+
+func (s *TestServer) acceptsEnv(name string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.acceptEnv == nil || s.acceptEnv[name]
 }
 
 // setSessionHooks installs observers for pty-req and window-change. onPTY
@@ -266,6 +314,7 @@ func (s *TestServer) session(newCh ssh.NewChannel) {
 	}
 
 	started := false
+	env := map[string]string{}
 	onPTY, onWinch := s.hooks()
 	for req := range reqs {
 		switch req.Type {
@@ -286,7 +335,16 @@ func (s *TestServer) session(newCh ssh.NewChannel) {
 			if req.WantReply {
 				_ = req.Reply(true, nil)
 			}
-		case "env", "signal":
+		case "env":
+			var p struct{ Name, Value string }
+			ok := ssh.Unmarshal(req.Payload, &p) == nil && s.acceptsEnv(p.Name)
+			if ok && !started {
+				env[p.Name] = p.Value
+			}
+			if req.WantReply {
+				_ = req.Reply(ok, nil)
+			}
+		case "signal":
 			if req.WantReply {
 				_ = req.Reply(true, nil)
 			}
@@ -313,7 +371,7 @@ func (s *TestServer) session(newCh ssh.NewChannel) {
 				_ = req.Reply(true, nil)
 			}
 			s.wg.Add(1)
-			go s.run(ch, cmd)
+			go s.run(ch, cmd, env)
 		default:
 			if req.WantReply {
 				_ = req.Reply(false, nil)
@@ -322,20 +380,32 @@ func (s *TestServer) session(newCh ssh.NewChannel) {
 	}
 }
 
-// run executes the handler and closes the channel with an exit-status, which
-// is the mechanism Interactive's exit-code propagation is built on.
-func (s *TestServer) run(ch ssh.Channel, cmd string) {
+// run executes the handler and closes the channel with an exit-status (or the
+// end the handler chose), which is the mechanism Interactive's exit-code
+// propagation is built on.
+func (s *TestServer) run(ch ssh.Channel, cmd string, env map[string]string) {
 	defer s.wg.Done()
 
-	var code int
+	var end ExecEnd
 	if isTerminfoCommand(cmd) {
-		code = s.terminfoHandler()(cmd, ch)
+		end.Status = s.terminfoHandler()(cmd, ch)
 	} else {
-		code = s.handler()(cmd, ch, ch, ch.Stderr())
+		end = s.handler()(&ExecCall{Command: cmd, Env: env, Stdin: ch, Stdout: ch, Stderr: ch.Stderr()})
 	}
 
 	_ = ch.CloseWrite()
-	_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{uint32(code)}))
+	switch {
+	case end.Drop:
+	case end.Signal != "":
+		_, _ = ch.SendRequest("exit-signal", false, ssh.Marshal(struct {
+			Signal     string
+			CoreDumped bool
+			Error      string
+			Lang       string
+		}{end.Signal, end.CoreDumped, "", ""}))
+	default:
+		_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{uint32(end.Status)}))
+	}
 	_ = ch.Close()
 }
 

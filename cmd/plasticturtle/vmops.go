@@ -39,6 +39,7 @@ type vmEnv struct {
 	clk   sys.Clock
 
 	ready       func(ctx context.Context, ip string) bool
+	dial        func(ctx context.Context, ip string) (*sshx.Client, error)
 	terminate   func(pid int) error
 	verifyShim  func() error
 	tartVersion func(ctx context.Context) (string, error)
@@ -73,6 +74,9 @@ func openVMEnv() (*vmEnv, error) {
 			// The same check the supervisor passes before it publishes a held
 			// instance running, so `ready` has one definition.
 			return sshx.ProbeGuest(ctx, net.JoinHostPort(ip, "22"), creds) == nil
+		},
+		dial: func(ctx context.Context, ip string) (*sshx.Client, error) {
+			return sshx.Dial(ctx, net.JoinHostPort(ip, "22"), creds)
 		},
 		terminate:  func(pid int) error { return syscall.Kill(pid, syscall.SIGTERM) },
 		verifyShim: func() error { return supervisor.VerifyShim(e.Store.ShimPath()) },

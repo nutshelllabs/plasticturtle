@@ -98,6 +98,12 @@ const (
 	// that already works, so a guest slow to answer costs the user a plainer
 	// TERM, never a slower prompt.
 	GuestProbeTimeout = 5 * time.Second
+
+	// ExecDialTimeout bounds `vm exec`'s own dial and handshake, and its
+	// workdir probe. Generous next to GuestProbeTimeout: a held guest that
+	// passed its readiness gate answers in about a second, and a caller would
+	// rather wait out a slow handshake than retry a guest_unreachable.
+	ExecDialTimeout = 30 * time.Second
 )
 
 // Locking.

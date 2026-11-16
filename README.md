@@ -441,7 +441,10 @@ and no trust prompt. `vm stop` shuts the guest down and keeps its disk, and only
 `vm delete` removes it. Held VMs are named `pth-…`. `turtle list` and
 `turtle ports` never show them, and their garbage collection never deletes them.
 Every verb answers in JSON under `--json`, including failures, which carry
-stable error codes. [doc/headless-contract.md](doc/headless-contract.md) is the
+stable error codes. `vm exec --key K -- argv...` runs a command in a held VM
+with its argv, stdin, stdout and stderr passed through byte for byte, and
+reports how it ended (exit code, signal, or transport failure) as one JSON line
+on `--result-fd`. [doc/headless-contract.md](doc/headless-contract.md) is the
 full contract.
 
 ## Ports

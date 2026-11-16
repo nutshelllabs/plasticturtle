@@ -106,6 +106,7 @@ func newVMCmd() *cobra.Command {
 		vmVerb("list", "Describe every held vm", func(cmd *cobra.Command) (any, error) {
 			return withEnv(func(v *vmEnv) (any, error) { return v.list(cmd.Context()) })
 		}),
+		newVMExecCmd(),
 		vmVerb("version", "Report the plasticturtle, contract and tart versions", func(cmd *cobra.Command) (any, error) {
 			return withEnv(func(v *vmEnv) (any, error) { return v.version(cmd.Context()) })
 		}),

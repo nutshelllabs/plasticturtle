@@ -172,9 +172,110 @@ Interactive instances are never listed.
 {"plasticturtle":"v1.2.3","contract":1,"tart":"2.41.1"}
 ```
 
-### `vm exec`
+### `vm exec --key K [flags] -- argv...`
 
-Added by plasticturtle-cve.2.
+Runs one command in a running held VM over the CLI's own ssh connection (the
+guest login of the Environment bullet above). It is a transport, not a verb
+with output: stdin, stdout and stderr are the remote command's own, so its
+outcome travels in-band on `--result-fd` and in the exit status.
+
+| flag | meaning |
+|---|---|
+| `--key K` | the VM; it must be `running` (`unknown_key`, `not_running`) |
+| `--workdir D` | run the command in guest directory `D` |
+| `--env K=V` | set `K` in the command's environment (repeatable) |
+| `--env-from K[=HOSTVAR]` | set `K` to this process's `HOSTVAR` (default `K`) (repeatable) |
+| `--tty` | allocate a PTY |
+| `--result-fd N` | write the result object to inherited descriptor `N` (N ≥ 3) |
+
+Everything after `--` is the command's argv. `--` is required, and the argv
+must not be empty.
+
+**argv is preserved exactly.** Each element is single-quoted for a POSIX
+shell, the elements are joined with spaces, and `exec ` is put in front. The
+guest login shell parses that string, as it does for OpenSSH, but the quoting
+makes the guest see exactly the caller's argv: spaces, quotes, `$`, newlines
+and empty elements included. This differs from `ssh host args`, which joins its
+arguments unquoted so that the remote shell re-splits and expands them. To run
+shell syntax, pass it explicitly: `-- sh -c 'cmd1 | cmd2'`.
+
+**Streams.** Without `--tty` there is no PTY, and stdin, stdout and stderr are
+byte-exact and streamed: nothing is buffered beyond ssh's own window. EOF on
+the CLI's stdin closes the remote stdin. When the remote command exits, `exec`
+returns once its stdout and stderr are written, without waiting for its own
+stdin to reach EOF. Under `--tty` the guest's terminal line discipline sits
+between the streams, stderr is merged into stdout, and byte-exactness is **not**
+promised. If the CLI's stdin is a terminal, `--tty` sizes the PTY like it and
+puts it in raw mode for the duration. No window-size changes are forwarded.
+
+**Result object.** With `--result-fd N`, exactly one JSON line is written to
+descriptor `N`, then `N` is closed. It is one of
+
+```json
+{"result":"exit","exit_code":0}
+{"result":"signal","signal":"TERM","core_dumped":false}
+{"result":"error","error":{"code":"env_refused","message":"…"}}
+```
+
+- `exit`: the remote command exited with `exit_code`.
+- `signal`: the remote command was killed by `signal` (the name without
+  `SIG`).
+- `error`: the remote command did not run to an exit status. Every failure
+  before it started (`usage`, `invalid_argument`, `unknown_key`,
+  `not_running`, `busy`, `argument_too_large`, `guest_unreachable`,
+  `workdir_not_found`, `env_refused`) means it **did not run**.
+  `transport_lost` means it was started and the connection or channel ended
+  without an exit status or exit signal: whether and how it finished is
+  unknown.
+
+The result object is authoritative. The exit status is the remote exit code
+for `exit`, and **255** for everything else, which is also what a remote
+`exit 255` gives.
+
+**Nothing is added to the remote's streams.** `exec` never writes to stdout.
+Without `--result-fd`, a failure *before the command started* is reported on
+stderr: as one `{"error":{"code","message"}}` line under `--json`, or one
+`error: <code>: <message>` line without it. A `transport_lost`, a signal or an
+exit adds nothing. With `--result-fd`, failures go only to the descriptor. An
+unusable `--result-fd` (below 3, or not open) is `invalid_argument` on stderr.
+
+**Environment.** `--env` and `--env-from` are sent as SSH `env` requests,
+each with want-reply, before the command starts, and never in the command
+string. The guest's sshd must list each name in `AcceptEnv` (for example a
+drop-in in `/etc/ssh/sshd_config.d/`; macOS starts sshd per connection, so no
+restart is needed). Any refusal closes the session before anything runs and
+fails with `env_refused`, whose message names the variable and never its
+value. Names must match `^[A-Za-z_][A-Za-z0-9_]*$`. An unset `HOSTVAR` is
+`invalid_argument`. A `--env` value is visible in the host's process list
+(it is in the CLI's argv); an `--env-from` value is not. Neither appears in
+the guest's process list.
+
+**Workdir.** Before the command, a probe session on the same connection runs
+`cd -- <D>`. If it fails, `exec` fails with `workdir_not_found` and nothing
+runs. The command string is then `cd -- <D> && exec …`.
+
+**Argument ceiling.** If the command string (workdir wrapper plus quoted argv)
+is longer than **261,120 bytes** (`MaxCommandBytes`, 256 KiB − 1 KiB), `exec`
+fails with `argument_too_large` before dialing. Above sshd's packet cap the
+guest drops the connection rather than reporting an error, so the ceiling is
+enforced here. Large data belongs on stdin. See Measured limits for the
+ceiling this client was measured against: 262,121 bytes, 1,001 above
+`MaxCommandBytes`.
+
+**Concurrency.** Each `vm exec` is its own process with its own ssh
+connection, and nothing in plasticturtle serialises them; any number may run
+against one key. The guest's sshd has the default `MaxStartups 10:30:100`:
+with more than 10 unauthenticated connections at once it starts dropping new
+ones, which surfaces as `guest_unreachable`. 8 concurrent execs on one VM are
+tested.
+
+**Killing `exec` does not kill the remote command.** With no PTY there is no
+SIGHUP: when the client dies, sshd closes the command's pipes and sends no
+signal. The command ends only if it reads EOF on stdin or stops on a write
+error. No signal is forwarded. To stop guest work, have the command report its
+process group (sshd puts each command in its own session, so `ps -o pgid= -p
+$$` from a `sh -c` wrapper), and end the group from a second exec: `vm exec
+--key K -- kill -- -<pgid>`.
 
 ## Config schema
 
@@ -212,6 +313,9 @@ the success object above, or
 Usage errors (an unknown flag, a missing `--key`, an unknown verb) are
 enveloped too, with code `usage`. `message` is for people. Branch on `code`.
 
+`vm exec` is the exception: its stdout belongs to the remote command, so its
+outcome goes to `--result-fd` (see `vm exec`).
+
 Without `--json`, output is human text that is not part of this contract, and
 an error is one line on stderr.
 
@@ -234,12 +338,19 @@ an error is one line on stderr.
 | `vm_limit` | the host already runs as many macOS guests as Virtualization.framework allows |
 | `boot_failed` | the VM did not come up: no address, no ssh, a timeout, or `tart run` exiting otherwise |
 | `tart_failed` | a tart command failed, or a running VM's `tart run` exited on its own |
+| `guest_unreachable` | `exec`: the ssh dial or handshake failed, or the guest would not open a session, a PTY or the command; nothing ran |
+| `env_refused` | `exec`: the guest's sshd refused an `--env`/`--env-from` variable (not in `AcceptEnv`); nothing ran |
+| `argument_too_large` | `exec`: the command string is over `MaxCommandBytes`; refused before dialing |
+| `workdir_not_found` | `exec`: the guest could not `cd` into `--workdir`; nothing ran |
+| `transport_lost` | `exec`: the command started, then the connection or channel ended without an exit status or signal |
 | `internal` | a plasticturtle bug or an unexpected host failure |
 
 ## Exit status
 
 - `0` on success.
 - `1` on any error, with or without `--json`.
+- `vm exec`: the remote exit code when the result is `exit`, and `255` for
+  everything else (a signal, and every error, usage errors included).
 
 ## Lifecycle
 
@@ -296,6 +407,10 @@ M-series Mac. See `spikes/elf-tart-engine/findings.md`.
 | readiness settle window (the `ready` check must pass every second, no failure, before `running`) | 15 s |
 | `vm create` to ready, open policy, with the settle window | 47–58 s (4 runs) |
 | `vm start` of a kept clone to ready, with the settle window | 44–49 s (3 runs) |
+| `vm exec` command string, longest the guest's sshd accepts from this (Go) client | 262,121 bytes; 262,122 drops the connection. `MaxCommandBytes` is 261,120, a margin of 1,001 bytes |
+| `vm exec` of a trivial command, end to end (process start, dial, run) | 0.24–0.27 s |
+| `vm exec` 100 MiB, byte-exact (sha-256 equal) | host→guest 0.9 s, guest→host 0.46 s, round trip through `cat` 0.66 s |
+| `vm exec` concurrency | 8 concurrent 3 s execs on one VM: all exit 0, 3.5 s wall |
 
 ## `reverse_ports`
 

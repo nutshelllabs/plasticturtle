@@ -35,6 +35,11 @@ const (
 	CodeVMLimit             Code = "vm_limit"
 	CodeBootFailed          Code = "boot_failed"
 	CodeTartFailed          Code = "tart_failed"
+	CodeGuestUnreachable    Code = "guest_unreachable"
+	CodeEnvRefused          Code = "env_refused"
+	CodeArgumentTooLarge    Code = "argument_too_large"
+	CodeWorkdirNotFound     Code = "workdir_not_found"
+	CodeTransportLost       Code = "transport_lost"
 	CodeInternal            Code = "internal"
 )
 
@@ -46,7 +51,8 @@ func Codes() []Code {
 		CodeAlreadyExists, CodeAlreadyRunning, CodeNotRunning, CodeBusy,
 		CodeImageNotFound, CodeImageInUse, CodeFirewallUnavailable,
 		CodeFirewallRefused, CodeVMLimit, CodeBootFailed, CodeTartFailed,
-		CodeInternal,
+		CodeGuestUnreachable, CodeEnvRefused, CodeArgumentTooLarge,
+		CodeWorkdirNotFound, CodeTransportLost, CodeInternal,
 	}
 }
 
@@ -72,3 +78,14 @@ func CodeOf(err error) Code {
 	}
 	return CodeInternal
 }
+
+// MaxCommandBytes is the longest command string `vm exec` sends: the workdir
+// wrapper plus the quoted argv. Anything longer is refused with
+// argument_too_large before dialing, because the guest's sshd answers an
+// over-long exec request by dropping the connection, not with an error.
+//
+// OpenSSH's packet cap is 256 KiB; the spike (S3c) measured 262,080 bytes
+// arriving and 262,144 resetting through the OpenSSH client. 1 KiB below the
+// cap leaves room for the request's framing. doc/headless-contract.md records
+// the ceiling measured with this Go client.
+const MaxCommandBytes = 256*1024 - 1024
