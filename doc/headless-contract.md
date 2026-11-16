@@ -66,10 +66,18 @@ never omitted.
 
 Validates the config on stdin and clones `image`. It boots the clone and waits
 until the guest is ready: the supervisor's ssh connection is up, and a fresh
-ssh dial has run `true`, which is the check `vm get` reports as `ready`. Then it
-returns, leaving the supervisor running detached. `"ready": true` in this
-output means that check passed before the verb returned, so a command can be
-run at once.
+ssh dial has run `true`, which is the check `vm get` reports as `ready`, and
+that check has kept passing, once a second, for a settle window of 15 s with
+no failure. Then it returns, leaving the supervisor running detached.
+`"ready": true` in this output means a command can be run at once.
+
+The settle window exists because every boot of a macOS guest has one stall,
+5–10 s wide, while its auto-login GUI session comes up: the guest is busy
+enough that new ssh handshakes take longer than the 5 s probe bound. On a first
+boot it can begin several seconds after the first passing check, so one pass
+is not enough. A check that fails inside the window restarts it, counted from
+the next pass. The supervisor log says `guest readiness lapsed after …` when
+that happens.
 
 ```json
 {"key":"K","name":"pth-…","image":"…","state":"running","ip":"192.168.64.5","ready":true}
@@ -91,8 +99,9 @@ A key that already has a VM fails with `already_exists`.
 ### `vm start --key K [--config -]`
 
 Boots an existing stopped held clone, without cloning. It waits for the same
-readiness check as `create`, and its output is the same as `create`'s:
-`"ready": true` means a fresh ssh dial ran `true` before `start` returned.
+readiness check as `create`, including the 15 s settle window (the guest's
+login stall comes once per boot, so a second boot has it too), and its output
+is the same as `create`'s: `"ready": true` means a command can be run at once.
 
 Without `--config` it reuses the config stored at create (or at the last
 start). With `--config`, `image` must be absent or equal to the VM's image
@@ -249,9 +258,11 @@ an error is one line on stderr.
 
 - **create** writes the record (`creating`) and spawns the supervisor. The
   supervisor clones, boots, waits for an address and for ssh, then waits until
-  a fresh ssh dial runs `true` (the `ready` check), then publishes `running`.
-  A guest that never passes that check within the boot timeout is a failed
-  boot (`boot_failed`).
+  a fresh ssh dial runs `true` (the `ready` check), and keeps waiting until
+  that check has passed every second for the 15 s settle window with no
+  failure (the guest's login stall, once per boot, can start after the first
+  pass). Only then does it publish `running`. A guest that never holds steady
+  for the window within the boot timeout is a failed boot (`boot_failed`).
 - A **failed create** deletes the clone. The supervisor records `stopped` with
   `failure`, and `create` reads it, then removes the record.
 - **stop** sends the supervisor SIGTERM. The supervisor shuts the guest down
@@ -282,6 +293,9 @@ M-series Mac. See `spikes/elf-tart-engine/findings.md`.
 | boot timeout | 120 s |
 | graceful stop bound before power-off | 30 s |
 | `ready` probe bound | 5 s |
+| readiness settle window (the `ready` check must pass every second, no failure, before `running`) | 15 s |
+| `vm create` to ready, open policy, with the settle window | 47–58 s (4 runs) |
+| `vm start` of a kept clone to ready, with the settle window | 44–49 s (3 runs) |
 
 ## `reverse_ports`
 

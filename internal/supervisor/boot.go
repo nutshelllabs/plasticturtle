@@ -152,30 +152,53 @@ func (r *run) boot(ctx, vmCtx context.Context) error {
 }
 
 // waitGuestReady holds a held boot in creating until the guest passes the
-// check `vm get` reports as ready: a fresh dial and a command that runs.
+// check `vm get` reports as ready, a fresh dial and a command that runs, and
+// keeps passing it for ptcfg.GuestReadySettle.
 //
-// The supervisor's own connection is not that evidence. On a kept clone's
-// second boot a real guest completed the supervisor's handshake and then
-// stalled every further handshake for about ten seconds, so a caller told
-// ready by `vm start` could not reach it. Each attempt is bounded by
-// ptcfg.GuestProbeTimeout and retried on the ssh backoff until the boot ends.
+// The supervisor's own connection is not that evidence, and neither is one
+// passing probe. Every boot of a real guest has one guest-wide stall, while its
+// GUI login comes up, in which new handshakes take longer than the probe bound.
+// On a kept clone's second boot it came before the first pass; on a first boot
+// it came up to ~8 s after it, so a caller told ready by `vm create` could not
+// reach the guest. Once a probe passes it is repeated every
+// ptcfg.GuestReadyInterval; a failure restarts the window from the next pass
+// and returns to the ssh backoff. Each attempt is bounded by
+// ptcfg.GuestProbeTimeout, and the whole wait by the boot context.
 func (r *run) waitGuestReady(ctx context.Context, addr string) error {
 	backoff := ptcfg.SSHRetryInitial
+	var steadySince time.Time // zero while the guest is not passing
 	for {
 		if err := r.bootInterrupted(ctx); err != nil {
 			return err
 		}
 		err := sshx.ProbeGuest(ctx, addr, r.d.Creds)
-		if err == nil {
-			r.logf("guest is ready: a fresh connection ran a command")
-			return nil
+		wait := ptcfg.GuestReadyInterval
+		switch {
+		case err == nil && steadySince.IsZero():
+			steadySince = r.clk.Now()
+			r.logf("guest answered; waiting %s for it to hold steady", ptcfg.GuestReadySettle)
+		case err == nil:
+			if r.clk.Now().Sub(steadySince) >= ptcfg.GuestReadySettle {
+				r.logf("guest is ready: fresh connections ran a command for %s", ptcfg.GuestReadySettle)
+				return nil
+			}
+		default:
+			if !steadySince.IsZero() {
+				r.logf("guest readiness lapsed after %s: %v", r.clk.Now().Sub(steadySince).Round(100*time.Millisecond), err)
+				steadySince, backoff = time.Time{}, ptcfg.SSHRetryInitial
+			} else {
+				r.logf("guest not ready yet: %v", err)
+			}
+			wait = backoff
+			if backoff *= 2; backoff > ptcfg.SSHRetryMax {
+				backoff = ptcfg.SSHRetryMax
+			}
 		}
-		r.logf("guest not ready yet: %v", err)
-		if serr := r.sleep(ctx, backoff); serr != nil {
-			return fmt.Errorf("%w (last readiness probe: %v)", serr, err)
-		}
-		if backoff *= 2; backoff > ptcfg.SSHRetryMax {
-			backoff = ptcfg.SSHRetryMax
+		if serr := r.sleep(ctx, wait); serr != nil {
+			if err != nil {
+				return fmt.Errorf("%w (last readiness probe: %v)", serr, err)
+			}
+			return serr
 		}
 	}
 }

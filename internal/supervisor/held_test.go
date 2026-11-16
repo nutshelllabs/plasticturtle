@@ -12,6 +12,7 @@ import (
 
 	"github.com/kenkeiter/plasticturtle/internal/config"
 	"github.com/kenkeiter/plasticturtle/internal/headless"
+	"github.com/kenkeiter/plasticturtle/internal/ptcfg"
 	"github.com/kenkeiter/plasticturtle/internal/state"
 	"github.com/kenkeiter/plasticturtle/internal/tart"
 )
@@ -82,10 +83,32 @@ func (h *harness) guestShutdown(status int) *atomic.Int32 {
 	return &asked
 }
 
-// heldRunning waits for the running state. Unlike the interactive lifecycle
-// there is no watcher that arms only after publishing, so the clock's waiter
-// count cannot say the boot is over; the record can.
+// settleSteps is how many readiness intervals a guest that keeps passing must
+// sit through, after its first passing probe, before the boot publishes running.
+const settleSteps = int(ptcfg.GuestReadySettle / ptcfg.GuestReadyInterval)
+
+// holdSteady lets n readiness intervals elapse, each one once the boot is
+// asleep between probes.
+func (h *harness) holdSteady(n int) {
+	h.t.Helper()
+	for range n {
+		h.clk.BlockUntil(heldRunningWaiters + 1) // the readiness sleep
+		h.clk.Advance(ptcfg.GuestReadyInterval)
+	}
+}
+
+// heldRunning takes a guest whose next probe passes through the settle window
+// and waits for the running state.
 func (h *harness) heldRunning() {
+	h.t.Helper()
+	h.holdSteady(settleSteps)
+	h.awaitHeldRunning()
+}
+
+// awaitHeldRunning waits for the running state. Unlike the interactive
+// lifecycle there is no watcher that arms only after publishing, so the
+// clock's waiter count cannot say the boot is over; the record can.
+func (h *harness) awaitHeldRunning() {
 	h.t.Helper()
 	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
 		if h.instanceState() == state.StateRunning {
@@ -94,6 +117,16 @@ func (h *harness) heldRunning() {
 		}
 	}
 	h.t.Fatalf("state = %q, want running", h.instanceState())
+}
+
+// stillCreating asserts the boot went back to sleep between probes without
+// publishing running.
+func (h *harness) stillCreating(why string) {
+	h.t.Helper()
+	h.clk.BlockUntil(heldRunningWaiters + 1)
+	if got := h.instanceState(); got != state.StateCreating {
+		h.t.Fatalf("state = %q %s, want creating", got, why)
+	}
 }
 
 func TestHeldStopShutsTheGuestDownAndKeepsEverything(t *testing.T) {
@@ -273,7 +306,8 @@ func TestBootFollowsTheGuestToItsRealAddress(t *testing.T) {
 // TestHeldBootWaitsUntilTheGuestRunsACommand: a real guest's second boot
 // completes the supervisor's handshake and then cannot serve a caller for
 // several seconds. `vm start` reports ready from the published state, so a held
-// boot must stay creating until a fresh connection has run a command.
+// boot must stay creating until a fresh connection has run a command, and
+// keeps running one for the settle window.
 func TestHeldBootWaitsUntilTheGuestRunsACommand(t *testing.T) {
 	h := newHeldHarness(t, true)
 	var ready atomic.Bool
@@ -293,17 +327,55 @@ func TestHeldBootWaitsUntilTheGuestRunsACommand(t *testing.T) {
 	h.start()
 
 	eventually(t, "a readiness probe", func() bool { return probes.Load() > 0 })
-	h.clk.BlockUntil(heldRunningWaiters + 1) // the probe's backoff sleep
-	if got := h.instanceState(); got != state.StateCreating {
-		t.Fatalf("state = %q while the guest cannot run a command, want creating", got)
-	}
+	h.stillCreating("while the guest cannot run a command")
 
 	ready.Store(true)
 	h.clk.Advance(time.Second)
-	h.heldRunning()
+	h.holdSteady(settleSteps - 1)
+	h.stillCreating("before the guest has held steady for the settle window")
+	h.holdSteady(1)
+	h.awaitHeldRunning()
 	if len(h.log.withPrefix("guest not ready yet")) == 0 {
 		t.Error("the failed probe was not logged")
 	}
+	h.cancel()
+	if err := h.finish(); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+}
+
+// TestHeldReadinessLapseRestartsTheSettleWindow: a real first boot passes the
+// readiness probe and then stalls every handshake for several seconds. A probe
+// that fails inside the settle window must cost the whole window again,
+// counted from the guest's recovery.
+func TestHeldReadinessLapseRestartsTheSettleWindow(t *testing.T) {
+	const failing = 6 // the first probe passes; the sixth fails
+	h := newHeldHarness(t, false)
+	var probes atomic.Int32
+	h.srv.SetExecHandler(func(cmd string, _ io.Reader, _, _ io.Writer) int {
+		switch cmd {
+		case "true":
+			if probes.Add(1) == failing {
+				return 1
+			}
+		case guestShutdownCommand:
+			_ = h.fake.Stop(context.Background(), h.instance, false)
+		}
+		return 0
+	})
+	h.start()
+
+	h.holdSteady(failing - 1) // probes 2..6; the last one fails
+	h.stillCreating("after the guest's readiness lapsed")
+	if got := h.log.withPrefix("guest readiness lapsed after 5s"); len(got) != 1 {
+		t.Errorf("lapse log lines = %q, want one naming 5s", got)
+	}
+	h.holdSteady(1) // the guest recovers: the window starts again
+	h.holdSteady(settleSteps - 1)
+	h.stillCreating("before a full window after the recovery")
+	h.holdSteady(1)
+	h.awaitHeldRunning()
+
 	h.cancel()
 	if err := h.finish(); err != nil {
 		t.Fatalf("Run: %v", err)

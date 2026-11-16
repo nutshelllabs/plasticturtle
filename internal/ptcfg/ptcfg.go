@@ -25,6 +25,21 @@ const (
 
 	// TCPProbeTimeout bounds a single dial attempt against the guest's :22.
 	TCPProbeTimeout = 2 * time.Second
+
+	// GuestReadySettle is how long a held boot's readiness probe must keep
+	// passing, with no failure, before the boot publishes running.
+	//
+	// Every boot of macos-golden-gate-base (tart 2.41.1) has one guest-wide
+	// stall, 5-10 s wide, in which new ssh handshakes take over 5 s: the
+	// auto-login GUI session's CPU storm (load average 77 at 50 s uptime). On a
+	// first boot it began up to ~8 s after the first passing probe, so a gate
+	// that trusted one pass let `vm create` report ready into it. 15 s covers
+	// that onset with margin (plasticturtle-cve.5).
+	GuestReadySettle = 15 * time.Second
+
+	// GuestReadyInterval is how often the readiness probe repeats during the
+	// settle window: once a second, the resolution the stall was measured at.
+	GuestReadyInterval = 1 * time.Second
 )
 
 // Supervisor loops.
