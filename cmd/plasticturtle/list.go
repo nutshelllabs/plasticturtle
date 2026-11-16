@@ -101,7 +101,9 @@ func collectListRows(e *env) ([]listRow, error) {
 	var rows []listRow
 	for _, id := range ids {
 		inst, ok := readInstanceForStatus(e, id)
-		if !ok {
+		if !ok || inst.Held() {
+			// Held instances belong to `vm list`; this table is the
+			// interactive lifecycle's.
 			continue
 		}
 

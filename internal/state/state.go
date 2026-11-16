@@ -37,6 +37,20 @@ import (
 // somebody else's and is never touched.
 var InstanceNamePattern = regexp.MustCompile(`^pt-[0-9a-f]{16}-[0-9a-f]{8}$`)
 
+// HeldInstanceNamePattern matches the clones of held (headless) instances.
+//
+// The prefix differs from InstanceNamePattern's on purpose. A plasticturtle
+// build that predates held instances sweeps any pt-… clone it finds no record
+// for, and it cannot understand a held record; under pth-… its safety boundary
+// leaves held clones alone. This build's GC knows both shapes.
+var HeldInstanceNamePattern = regexp.MustCompile(`^pth-[0-9a-f]{16}-[0-9a-f]{8}$`)
+
+// OwnedVMName reports whether name is a VM this tool created: an interactive
+// clone or a held one. Every path that deletes a VM checks this first.
+func OwnedVMName(name string) bool {
+	return InstanceNamePattern.MatchString(name) || HeldInstanceNamePattern.MatchString(name)
+}
+
 // projectIDPattern is the shape ProjectID produces. NewInstanceName checks its
 // argument against it so that a generated name can never fail
 // InstanceNamePattern: the generator and the safety boundary must not be able
@@ -97,7 +111,23 @@ const (
 	StateRunning  InstanceState = "running"
 	StateStopping InstanceState = "stopping"
 	StateDead     InstanceState = "dead"
+
+	// StateStopped is a held instance whose clone is on disk and not running.
+	// Interactive instances never reach it: they go to dead and are removed.
+	StateStopped InstanceState = "stopped"
 )
+
+// LifecycleHeld marks a record as a held (headless) instance: a clone the
+// caller owns by key, which no session count or idle watcher tears down. The
+// empty lifecycle is the interactive one every older record describes.
+const LifecycleHeld = "held"
+
+// Failure is why a held instance last failed to boot or stopped on its own.
+// Code is one of the headless contract's error codes.
+type Failure struct {
+	Code    string `json:"code"`
+	Message string `json:"message"`
+}
 
 // Instance is the current instance record for a project.
 type Instance struct {
@@ -133,7 +163,35 @@ type Instance struct {
 
 	CreatedAt time.Time `json:"createdAt"`
 	Ports     []PortMap `json:"ports"`
+
+	// The fields below describe held instances only, and are absent from every
+	// interactive record.
+
+	// Lifecycle is LifecycleHeld for a held instance and empty otherwise.
+	Lifecycle string `json:"lifecycle,omitempty"`
+
+	// Key is the caller's key, stored verbatim. The project ID is derived from
+	// it (see HeldProjectID); the key is kept so `vm list` can report it.
+	Key string `json:"key,omitempty"`
+
+	// Image is what the clone was made from, kept so `vm start --config` can
+	// refuse a config naming a different one.
+	Image string `json:"image,omitempty"`
+
+	// HeldConfig is the validated headless config the instance last booted
+	// with, as JSON. state does not interpret it.
+	HeldConfig json.RawMessage `json:"heldConfig,omitempty"`
+
+	// Failure is the last boot failure or unexpected stop, cleared by a start.
+	Failure *Failure `json:"failure,omitempty"`
+
+	// Graceful reports whether the last stop was the guest's own shutdown
+	// (true) or tart's power-off fallback (false).
+	Graceful bool `json:"graceful,omitempty"`
 }
+
+// Held reports whether the record is a held instance.
+func (i *Instance) Held() bool { return i != nil && i.Lifecycle == LifecycleHeld }
 
 // VM returns the tart VM name this record owns. Every call that reaches tart
 // goes through it, so a record written before VMName existed still names its
@@ -236,10 +294,31 @@ func NewInstanceName(projectID string) (string, error) {
 	return "pt-" + projectID + "-" + hex.EncodeToString(b[:]), nil
 }
 
+// heldKeyDomain separates held IDs from interactive ones: an interactive ID
+// hashes a bare path, so no key can ever produce a project's ID.
+const heldKeyDomain = "plasticturtle/vm-key\x00"
+
+// HeldProjectID is the state ID of the held instance with this key:
+// sha256("plasticturtle/vm-key\x00" + key), hex, first 16 chars.
+func HeldProjectID(key string) string {
+	sum := sha256.Sum256([]byte(heldKeyDomain + key))
+	return hex.EncodeToString(sum[:])[:projectIDLen]
+}
+
+// NewHeldInstanceName returns pth-<id>-<8 hex chars of randomness>.
+func NewHeldInstanceName(id string) (string, error) {
+	name, err := NewInstanceName(id)
+	if err != nil {
+		return "", err
+	}
+	return "pth-" + strings.TrimPrefix(name, "pt-"), nil
+}
+
 // projectIDFromInstanceName recovers the project ID embedded in a VM name. The
-// caller must have already matched InstanceNamePattern.
+// caller must have already matched OwnedVMName.
 func projectIDFromInstanceName(name string) string {
-	return name[len("pt-") : len("pt-")+projectIDLen]
+	rest := strings.TrimPrefix(strings.TrimPrefix(name, "pth-"), "pt-")
+	return rest[:projectIDLen]
 }
 
 // newSessionID returns an ID satisfying sessionIDPattern.
@@ -666,7 +745,10 @@ func (s *Store) ListProjectIDs() ([]string, error) {
 //     is force-stopped and deleted, then the state directory is removed;
 //   - VMs named like ours with no corresponding state directory.
 //
-// It only ever deletes VMs matching InstanceNamePattern. GC takes each
+// A held instance is the exception to the second rule: its record and clone
+// are kept, and a still-running VM is only force-stopped (see settleHeld).
+//
+// It only ever deletes VMs matching OwnedVMName. GC takes each
 // project's lock itself and skips projects it cannot lock promptly, so a
 // status command never blocks behind a busy project.
 func (s *Store) GC(ctx context.Context, tc tart.Client) error {
@@ -730,6 +812,14 @@ func (s *Store) GCProject(ctx context.Context, tc tart.Client, projectID string)
 		return sessErr
 	}
 
+	if inst.Held() {
+		// A held clone is the caller's, and a stopped one always has a dead
+		// supervisor, so the reclaim below would delete exactly what `vm stop`
+		// promised to keep. Only `vm delete` removes a held instance; GC just
+		// makes sure nothing runs unsupervised and says so in the record.
+		return errors.Join(sessErr, s.settleHeld(ctx, tc, projectID, inst))
+	}
+
 	// The supervisor is gone: nothing will ever move this instance forward,
 	// its sessions are attached to an SSH server that is about to disappear,
 	// and the VM (if any) is unmanaged. Reclaim both.
@@ -745,6 +835,21 @@ func (s *Store) GCProject(ctx context.Context, tc tart.Client, projectID string)
 	}
 	errs = append(errs, s.RemoveProject(projectID))
 	return errors.Join(errs...)
+}
+
+// settleHeld marks an unsupervised held instance stopped, force-stopping its VM
+// first if tart still runs it. The record is kept until that has happened.
+func (s *Store) settleHeld(ctx context.Context, tc tart.Client, projectID string, inst *Instance) error {
+	if inst.State == StateStopped {
+		return nil
+	}
+	if err := forceStopVM(ctx, tc, inst.VM()); err != nil {
+		return err
+	}
+	inst.State = StateStopped
+	inst.VMIP, inst.VMPID = "", 0
+	inst.Graceful = false
+	return s.WriteInstance(projectID, inst)
 }
 
 // supervisorReclaimable reports whether an instance record may be torn down.
@@ -792,7 +897,7 @@ func (s *Store) gcOrphanVMs(ctx context.Context, tc tart.Client) error {
 		}
 		// The safety boundary. Everything below this line can delete a VM, so
 		// nothing that is not provably ours may get past it.
-		if !InstanceNamePattern.MatchString(vm.Name) {
+		if !OwnedVMName(vm.Name) {
 			continue
 		}
 		// tart list also reports cached OCI images; those are never clones we
@@ -868,6 +973,12 @@ func reclaimVM(ctx context.Context, tc tart.Client, inst *Instance) error {
 // under nobody's ownership, so it may only be discarded once that has stopped
 // being true.
 func forceStopVM(ctx context.Context, tc tart.Client, name string) error {
+	return ForceStopVM(ctx, tc, name)
+}
+
+// ForceStopVM is forceStopVM for callers outside this package (the held
+// lifecycle's own reconcile). A VM that is not running counts as stopped.
+func ForceStopVM(ctx context.Context, tc tart.Client, name string) error {
 	if tc == nil || name == "" {
 		return nil
 	}
@@ -894,10 +1005,16 @@ func forceStopVM(ctx context.Context, tc tart.Client, name string) error {
 // outcome. It refuses to touch a name that is not ours; every deletion path in
 // this package funnels through here so that check exists exactly once.
 func forceDeleteVM(ctx context.Context, tc tart.Client, name string) error {
+	return ForceDeleteVM(ctx, tc, name)
+}
+
+// ForceDeleteVM is forceDeleteVM for callers outside this package: `vm delete`
+// and a failed `vm create` reach tart through the same safety check GC does.
+func ForceDeleteVM(ctx context.Context, tc tart.Client, name string) error {
 	if tc == nil || name == "" {
 		return nil
 	}
-	if !InstanceNamePattern.MatchString(name) {
+	if !OwnedVMName(name) {
 		return fmt.Errorf("state: refusing to delete vm %q: not a plasticturtle instance", name)
 	}
 

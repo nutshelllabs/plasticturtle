@@ -84,6 +84,12 @@ type run struct {
 	booted    bool
 	published bool
 
+	// bootErr is why the boot failed, kept for the held lifecycle's failure
+	// record. runStderr is the tail of tart run's stderr, which is the only
+	// place tart says that a VM limit or the firewall shim stopped it.
+	bootErr   error
+	runStderr *tailBuffer
+
 	// stopping is set by the session watcher when it publishes state stopping
 	// itself, under the same lock in which it confirmed the session set was
 	// empty. Teardown reads it from another goroutine, hence the atomic.
@@ -91,6 +97,9 @@ type run struct {
 }
 
 func (r *run) logf(format string, args ...any) { r.d.Logf(format, args...) }
+
+// held reports whether this is a held instance; see Params.Held.
+func (r *run) held() bool { return r.p.Held != nil }
 
 // vmName is the name every tart call in this package uses.
 //
@@ -157,6 +166,7 @@ func (r *run) execute(ctx context.Context) error {
 	go func() { defer watchers.Done(); r.watchSignals(ctx, sigCh) }()
 
 	if err := r.boot(ctx, vmCtx); err != nil {
+		r.bootErr = err
 		r.requestStop(stopBootFailed, "boot failed: %v", err)
 		watchers.Wait()
 		r.teardown(ctx)
@@ -164,6 +174,7 @@ func (r *run) execute(ctx context.Context) error {
 	}
 
 	if err := r.publish(); err != nil {
+		r.bootErr = err
 		r.requestStop(stopBootFailed, "publishing running state failed: %v", err)
 		watchers.Wait()
 		r.teardown(ctx)
@@ -174,8 +185,13 @@ func (r *run) execute(ctx context.Context) error {
 	// The second watcher, alongside the signal watcher already running and the
 	// tart run child's own goroutine started in boot. All three funnel into
 	// requestStop; none of them tears anything down itself.
-	watchers.Add(1)
-	go func() { defer watchers.Done(); r.watchSessions() }()
+	//
+	// A held instance has no sessions to count: it runs until it is told to
+	// stop or its VM dies, both of which the other two watchers already see.
+	if !r.held() {
+		watchers.Add(1)
+		go func() { defer watchers.Done(); r.watchSessions() }()
+	}
 	watchers.Wait()
 
 	r.teardown(ctx)
@@ -215,6 +231,7 @@ func (r *run) claim() error {
 				r.p.InstanceName, inst.SupervisorPID)
 		}
 		inst.InstanceName = r.p.InstanceName
+		r.stampHeld(inst)
 		inst.VMName = r.vmName()
 		inst.Persist = r.p.Persist
 		inst.ProjectPath = r.p.Config.ProjectPath
@@ -285,6 +302,7 @@ func (r *run) withInstance(mutate func(*state.Instance) error) error {
 			CreatedAt:    r.clk.Now(),
 			Ports:        portMaps(r.p.Ports),
 		}
+		r.stampHeld(inst)
 	}
 	if err := mutate(inst); err != nil {
 		return err
@@ -297,6 +315,20 @@ func (r *run) withInstance(mutate func(*state.Instance) error) error {
 	// that happened" is the first question anyone reading it asks.
 	r.logf("state: %s", inst.State)
 	return nil
+}
+
+// stampHeld marks a record as this held instance's. The vm command wrote these
+// fields already; restating them keeps a rebuilt record a held one, which is
+// what keeps garbage collection from deleting its clone.
+func (r *run) stampHeld(inst *state.Instance) {
+	if !r.held() {
+		return
+	}
+	inst.Lifecycle = state.LifecycleHeld
+	inst.Key = r.p.Held.Key
+	if inst.Image == "" {
+		inst.Image = r.p.Config.Image
+	}
 }
 
 // heartbeat touches the heartbeat file until done is closed.

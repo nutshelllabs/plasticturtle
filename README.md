@@ -269,13 +269,14 @@ turtle allow [path]              Show what the config grants, then trust its exa
 turtle shell [path] [--persist]  Enter the project's VM, creating it if needed
 turtle ports [path] [--global]   Configured forwards and their live status
 turtle list                      Active instances with resource usage
+turtle vm <verb> --key K         Headless held VMs for programs (see below)
 ```
 
 `path` defaults to the working directory. Except for `init`, `turtle` walks upward
 from it to the nearest `.plasticturtle`, so every command works from a
 subdirectory.
 
-Global flags: `--json` (honored by `list` and `ports`), `-v`/`--verbose`,
+Global flags: `--json` (honored by `list`, `ports` and `vm`), `-v`/`--verbose`,
 `--version`.
 
 Hidden subcommands, listed for completeness — do not invoke them yourself:
@@ -430,6 +431,18 @@ rather than everything eventually.
 
 `--json` emits an array of objects with keys `projectPath`, `vmPort`, `hostPort`,
 `originalHostPort`, `status`, `conflict`. Every key is always present.
+
+### `turtle vm`
+
+A headless mode for programs: `vm create`, `start`, `stop`, `delete`, `get`,
+`list` and `version` manage **held** VMs. A held VM is a clone the caller owns
+under its own `--key`, booted from a JSON config on stdin, with no project file
+and no trust prompt. `vm stop` shuts the guest down and keeps its disk, and only
+`vm delete` removes it. Held VMs are named `pth-…`. `turtle list` and
+`turtle ports` never show them, and their garbage collection never deletes them.
+Every verb answers in JSON under `--json`, including failures, which carry
+stable error codes. [doc/headless-contract.md](doc/headless-contract.md) is the
+full contract.
 
 ## Ports
 

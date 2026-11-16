@@ -10,6 +10,7 @@ import (
 	"syscall"
 
 	"github.com/kenkeiter/plasticturtle/internal/config"
+	"github.com/kenkeiter/plasticturtle/internal/headless"
 	"github.com/kenkeiter/plasticturtle/internal/netfw"
 	"github.com/kenkeiter/plasticturtle/internal/progname"
 )
@@ -33,8 +34,8 @@ func (r *run) networkRunOpts() (softnet bool, env []string, err error) {
 	}
 	shim := r.d.Store.ShimPath()
 	if err := verifyShim(shim, os.Stat); err != nil {
-		return false, nil, fmt.Errorf("restricted network policy needs the firewall shim: %w\n"+
-			"install it once with: "+progname.Get()+" setup", err)
+		return false, nil, coded(headless.CodeFirewallUnavailable, fmt.Errorf("restricted network policy needs the firewall shim: %w\n"+
+			"install it once with: "+progname.Get()+" setup", err))
 	}
 	ifaces, err := readHostIfaces()
 	if err != nil {

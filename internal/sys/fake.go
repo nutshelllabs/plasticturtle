@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 	"sync"
@@ -224,10 +225,10 @@ func (r *FakeRunner) Run(ctx context.Context, name string, args ...string) ([]by
 }
 
 func (r *FakeRunner) Start(ctx context.Context, name string, args ...string) (Process, error) {
-	return r.StartEnv(ctx, name, nil, args...)
+	return r.StartEnv(ctx, name, nil, nil, args...)
 }
 
-func (r *FakeRunner) StartEnv(ctx context.Context, name string, env []string, args ...string) (Process, error) {
+func (r *FakeRunner) StartEnv(ctx context.Context, name string, env []string, _ io.Writer, args ...string) (Process, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	c := Call{Name: name, Args: args, Env: env}

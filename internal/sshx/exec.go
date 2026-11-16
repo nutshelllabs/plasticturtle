@@ -50,3 +50,39 @@ func (c *Client) run(ctx context.Context, cmd string, stdin io.Reader) ([]byte, 
 	}
 	return out.Bytes(), nil
 }
+
+// ErrNoSession is RunCommand failing before the command was sent: the
+// connection could not open a session, so nothing ran on the guest.
+var ErrNoSession = errors.New("ssh: could not open a session")
+
+// RunCommand runs cmd on the guest without a PTY, discarding its output, and
+// reports the remote exit status apart from transport failure: err is non-nil
+// only when no exit status came back (the session could not be opened, the
+// connection dropped, or ctx ended), and status is meaningful only when err is
+// nil.
+//
+// It is for pt's own short commands: the readiness probe and the guest
+// shutdown a held stop asks for, which is expected to lose its connection.
+func (c *Client) RunCommand(ctx context.Context, cmd string) (status int, err error) {
+	sess, err := c.conn.NewSession()
+	if err != nil {
+		return 0, fmt.Errorf("%w: %v", ErrNoSession, err)
+	}
+	defer sess.Close()
+
+	stop := context.AfterFunc(ctx, func() { _ = sess.Close() })
+	defer stop()
+
+	err = sess.Run(cmd)
+	if ctxErr := ctx.Err(); ctxErr != nil && err != nil {
+		return 0, fmt.Errorf("guest command: %w", ctxErr)
+	}
+	var exitErr *ssh.ExitError
+	switch {
+	case err == nil:
+		return 0, nil
+	case errors.As(err, &exitErr):
+		return exitErr.ExitStatus(), nil
+	}
+	return 0, fmt.Errorf("guest command: %w", err)
+}

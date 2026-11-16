@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"time"
@@ -44,15 +45,18 @@ func (realRunner) Run(ctx context.Context, name string, args ...string) ([]byte,
 }
 
 func (r realRunner) Start(ctx context.Context, name string, args ...string) (Process, error) {
-	return r.StartEnv(ctx, name, nil, args...)
+	return r.StartEnv(ctx, name, nil, nil, args...)
 }
 
-func (realRunner) StartEnv(ctx context.Context, name string, env []string, args ...string) (Process, error) {
+func (realRunner) StartEnv(ctx context.Context, name string, env []string, stderr io.Writer, args ...string) (Process, error) {
 	cmd := exec.CommandContext(ctx, name, args...)
 	// A long-lived child's output is the supervisor's log; callers redirect by
 	// setting their own process stdio before Start is reached.
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
+	if stderr != nil {
+		cmd.Stderr = stderr
+	}
 	if len(env) > 0 {
 		// os/exec uses the last value for a repeated key, so appending lets a
 		// caller-supplied PATH or PT_* override the inherited environment.

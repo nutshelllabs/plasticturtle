@@ -69,7 +69,7 @@ func (c *cli) Run(ctx context.Context, name string, opts RunOpts) (sys.Process, 
 
 	// Start, not Run: `tart run` is the VM's lifetime. The handle is the only
 	// way the supervisor learns that the guest died on its own.
-	p, err := c.r.StartEnv(ctx, c.bin, opts.Env, args...)
+	p, err := c.r.StartEnv(ctx, c.bin, opts.Env, opts.Stderr, args...)
 	if err != nil {
 		return nil, mapErr(name, err)
 	}
@@ -107,6 +107,19 @@ func (c *cli) IP(ctx context.Context, name string) (string, error) {
 		return "", fmt.Errorf("%s: %w", name, ErrNoIP)
 	}
 	return ip, nil
+}
+
+// Version returns the version string of the tart binary at bin (empty means
+// DefaultBinary). It is not on Client: nothing in a VM's lifecycle needs it.
+func Version(ctx context.Context, bin string, r sys.Runner) (string, error) {
+	if bin == "" {
+		bin = DefaultBinary
+	}
+	out, err := r.Run(ctx, bin, "--version")
+	if err != nil {
+		return "", fmt.Errorf("tart --version: %w", err)
+	}
+	return strings.TrimSpace(string(out)), nil
 }
 
 func (c *cli) List(ctx context.Context) ([]VM, error) {
@@ -156,6 +169,7 @@ const (
 	stderrNotFound = "does not exist"      // `the specified VM "x" does not exist`
 	stderrNoIP     = "no ip address"       // `no IP address found, is your VM running?`
 	stderrNoBinary = "file not found in $" // os/exec's "executable file not found in $PATH"
+	stderrNotRun   = "is not running"      // `tart stop`: `VM "x" is not running`
 )
 
 // mapErr promotes the two failures pt reacts to into sentinels and passes
@@ -175,6 +189,8 @@ func mapErr(name string, err error) error {
 		return fmt.Errorf("%s: %w", name, ErrNotFound)
 	case strings.Contains(msg, stderrNoIP):
 		return fmt.Errorf("%s: %w", name, ErrNoIP)
+	case strings.Contains(msg, stderrNotRun):
+		return fmt.Errorf("%s: %w", name, ErrNotRunning)
 	}
 	return err
 }

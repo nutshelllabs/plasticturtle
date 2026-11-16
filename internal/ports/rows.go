@@ -112,7 +112,7 @@ func GlobalRows(ctx context.Context, s *state.Store) ([]Row, error) {
 			return nil, err
 		}
 		inst, ok := readInstance(s, id)
-		if !ok {
+		if !ok || inst.Held() {
 			continue
 		}
 		// The spec scopes --global to live supervisors: a project whose

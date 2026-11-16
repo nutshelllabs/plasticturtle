@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/kenkeiter/plasticturtle/internal/config"
+	"github.com/kenkeiter/plasticturtle/internal/headless"
 	"github.com/kenkeiter/plasticturtle/internal/progname"
 	"github.com/kenkeiter/plasticturtle/internal/ptcfg"
 	"github.com/kenkeiter/plasticturtle/internal/sshx"
@@ -29,8 +30,12 @@ var errBootTimeout = fmt.Errorf("did not become reachable within %s", ptcfg.Boot
 // even though neither step was individually slow, and that is the only bound a
 // user waiting at a spinner can reason about.
 func (r *run) boot(ctx, vmCtx context.Context) error {
-	if err := r.checkTrust(); err != nil {
-		return err
+	// A held instance has no project file and so nothing a user allowed: its
+	// caller handed the config over directly, which is the whole point.
+	if !r.held() {
+		if err := r.checkTrust(); err != nil {
+			return err
+		}
 	}
 	if err := r.checkMounts(); err != nil {
 		return err
@@ -60,9 +65,15 @@ func (r *run) boot(ctx, vmCtx context.Context) error {
 		// shell has already confirmed the image exists locally and is not
 		// running elsewhere; those are questions with a terminal to answer on.
 		r.logf("persist: booting %s in place; changes are kept", name)
+	} else if r.held() && r.p.Held.Start {
+		r.logf("held: starting existing clone %s", name)
 	} else {
 		if err := r.d.Tart.Clone(bootCtx, r.p.Config.Image, name); err != nil {
-			return fmt.Errorf("clone %s: %w", r.p.Config.Image, err)
+			code := headless.CodeTartFailed
+			if errors.Is(err, tart.ErrNotFound) {
+				code = headless.CodeImageNotFound
+			}
+			return coded(code, fmt.Errorf("clone %s: %w", r.p.Config.Image, err))
 		}
 		// From here on there is a clone on disk, so every failure path below
 		// has to go through teardown rather than simply returning.
@@ -76,7 +87,7 @@ func (r *run) boot(ctx, vmCtx context.Context) error {
 		// the config is the only statement anyone has made about what this VM
 		// should be given.
 		if err := r.d.Tart.Set(bootCtx, name, r.p.Config.CPU, r.p.Config.Memory); err != nil {
-			return fmt.Errorf("set resources: %w", err)
+			return coded(headless.CodeTartFailed, fmt.Errorf("set resources: %w", err))
 		}
 		r.logf("resources: cpu=%d memory=%d MiB (zero means inherit)", r.p.Config.CPU, r.p.Config.Memory)
 	}
@@ -92,9 +103,10 @@ func (r *run) boot(ctx, vmCtx context.Context) error {
 		Dirs:       dirShares(r.p.Config.Mounts),
 		Softnet:    softnet,
 		Env:        netEnv,
+		Stderr:     r.runStderrSink(),
 	})
 	if err != nil {
-		return fmt.Errorf("run %s: %w", name, err)
+		return coded(headless.CodeTartFailed, fmt.Errorf("run %s: %w", name, err))
 	}
 	r.booted = true
 	r.vmPID = proc.Pid()
@@ -112,8 +124,8 @@ func (r *run) boot(ctx, vmCtx context.Context) error {
 		return err
 	}
 
-	addr := net.JoinHostPort(ip, strconv.Itoa(sshPort))
-	if err := r.waitForSSHD(bootCtx, addr); err != nil {
+	addr, err := r.waitForSSHD(bootCtx)
+	if err != nil {
 		return err
 	}
 
@@ -179,18 +191,29 @@ func (r *run) waitForIP(ctx context.Context) (string, error) {
 // The probe exists so the log distinguishes "the guest is not listening yet"
 // from "the guest refused our credentials"; the dial that follows would retry
 // on its own, but its failures all look alike.
-func (r *run) waitForSSHD(ctx context.Context, addr string) error {
+//
+// The address is re-resolved between probes. A clone that keeps its image's
+// MAC address inherits that MAC's DHCP leases, and tart ip can report a stale
+// one from an earlier boot on another subnet before the guest's own lease
+// lands; probing only the first answer would wait out the boot timeout on an
+// address nobody holds.
+func (r *run) waitForSSHD(ctx context.Context) (string, error) {
 	backoff := ptcfg.SSHRetryInitial
 	for {
 		if err := r.bootInterrupted(ctx); err != nil {
-			return err
+			return "", err
 		}
+		addr := net.JoinHostPort(r.vmIP, strconv.Itoa(sshPort))
 		if err := sshx.ProbeTCP(ctx, addr); err == nil {
 			r.logf("sshd is accepting connections on %s", addr)
-			return nil
+			return addr, nil
+		}
+		if ip, err := r.d.Tart.IP(ctx, r.vmName()); err == nil && ip != "" && ip != r.vmIP {
+			r.logf("guest address is now %s (was %s)", ip, r.vmIP)
+			r.vmIP = ip
 		}
 		if err := r.sleep(ctx, backoff); err != nil {
-			return err
+			return "", err
 		}
 		if backoff *= 2; backoff > ptcfg.SSHRetryMax {
 			backoff = ptcfg.SSHRetryMax

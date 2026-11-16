@@ -9,6 +9,7 @@ package sys
 
 import (
 	"context"
+	"io"
 	"os"
 	"time"
 )
@@ -44,7 +45,10 @@ type Runner interface {
 	// over the current process environment for the child. A later entry wins
 	// over an earlier one and over an inherited variable of the same name, so a
 	// caller can override PATH by including "PATH=..." here.
-	StartEnv(ctx context.Context, name string, env []string, args ...string) (Process, error)
+	//
+	// A non-nil stderr receives the child's stderr instead of this process's
+	// own; nil inherits it.
+	StartEnv(ctx context.Context, name string, env []string, stderr io.Writer, args ...string) (Process, error)
 }
 
 // Process is a running child started by Runner.Start.

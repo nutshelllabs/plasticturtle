@@ -9,6 +9,7 @@ package tart
 import (
 	"context"
 	"errors"
+	"io"
 
 	"github.com/kenkeiter/plasticturtle/internal/sys"
 )
@@ -25,6 +26,11 @@ var (
 	// ErrNoIP means the guest has not yet acquired a DHCP lease. It is the
 	// expected error while polling during boot, not a failure.
 	ErrNoIP = errors.New("tart: vm has no ip yet")
+
+	// ErrNotRunning means tart was asked to stop a VM that is not running
+	// (tart stop exits 2 with "is not running"). A caller that wanted the VM
+	// stopped has its answer.
+	ErrNotRunning = errors.New("tart: vm is not running")
 )
 
 // Source is where a VM or image came from.
@@ -76,6 +82,10 @@ type RunOpts struct {
 	// real softnet on PATH and to name the policy file. A later entry overrides
 	// an earlier one and any inherited variable.
 	Env []string
+
+	// Stderr, when set, receives tart run's stderr in place of the caller's
+	// own, so a caller can read why a boot failed as well as log it.
+	Stderr io.Writer
 }
 
 // Client is the tart surface pt uses. Every method takes a context so boot

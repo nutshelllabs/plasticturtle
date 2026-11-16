@@ -2,7 +2,9 @@ package tart
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"sort"
 	"strings"
 	"sync"
@@ -35,6 +37,38 @@ type Fake struct {
 	procs   map[string]*sys.FakeProcess
 	fail    map[string]error
 	nextPID int
+
+	// runStderr, when set, makes the next Run write it to RunOpts.Stderr and
+	// return a process that has already exited with an error: tart run failing
+	// at boot, which is how a VM limit or a refused firewall shim looks.
+	runStderr string
+
+	// strictStop makes Stop on a stopped VM fail with ErrNotRunning, as the
+	// real tart does, instead of succeeding idempotently.
+	strictStop bool
+}
+
+// Stderr strings the real tart run prints for failures pt classifies. They
+// are here so tests drive the classifier with what tart actually says.
+const (
+	StderrVMLimit       = "Error: The number of VMs exceeds the system limit"
+	StderrSoftnetFailed = "Error: Softnet process terminated prematurely"
+)
+
+// FailNextRun makes the next Run fail the way tart run does when it exits at
+// boot: stderr is written to RunOpts.Stderr and the process exits non-zero.
+func (f *Fake) FailNextRun(stderr string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.runStderr = stderr
+}
+
+// StrictStop makes Stop of a VM that is not running fail with ErrNotRunning,
+// as tart 2.41.1 does (exit 2, "is not running").
+func (f *Fake) StrictStop() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.strictStop = true
 }
 
 // NewFake returns a Fake with the given images already present.
@@ -182,6 +216,17 @@ func (f *Fake) Run(ctx context.Context, name string, opts RunOpts) (sys.Process,
 	if v.running {
 		return nil, fmt.Errorf("%s: already running", name)
 	}
+	if msg := f.runStderr; msg != "" {
+		f.runStderr = ""
+		if opts.Stderr != nil {
+			_, _ = io.WriteString(opts.Stderr, msg+"\n")
+		}
+		p := sys.NewFakeProcess(f.nextPID)
+		f.nextPID++
+		p.Exit(errors.New("exit status 1"))
+		f.procs[name] = p
+		return p, nil
+	}
 	v.running = true
 	v.dirs = append([]DirShare(nil), opts.Dirs...)
 	p := sys.NewFakeProcess(f.nextPID)
@@ -199,6 +244,9 @@ func (f *Fake) Stop(ctx context.Context, name string, force bool) error {
 	v, err := f.vm(name)
 	if err != nil {
 		return err
+	}
+	if f.strictStop && !v.running {
+		return fmt.Errorf("%s: %w", name, ErrNotRunning)
 	}
 	// Idempotent on purpose: teardown stops gracefully and then again with
 	// force, and the second call must not look like a failure.
@@ -251,6 +299,16 @@ func (f *Fake) IP(ctx context.Context, name string) (string, error) {
 		return "", fmt.Errorf("%s: %w", name, ErrNoIP)
 	}
 	return f.ips[name], nil
+}
+
+// SetRunning marks an existing VM running or stopped without a process, as
+// another program's `tart run` would look from here.
+func (f *Fake) SetRunning(name string, running bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if v := f.vms[name]; v != nil {
+		v.running = running
+	}
 }
 
 func (f *Fake) List(ctx context.Context) ([]VM, error) {

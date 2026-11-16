@@ -556,6 +556,18 @@ func resolveNetwork(n *Network) ResolvedNetwork {
 	return out
 }
 
+// ValidateNetwork checks a network block by exactly the rules a .plasticturtle
+// file's is held to, and ResolveNetwork normalizes one that passed. They are
+// exported for the headless config schema, which must not grow a second,
+// subtly different firewall grammar.
+func ValidateNetwork(n *Network) error { return errors.Join(validateNetwork(n)...) }
+
+// ResolveNetwork is resolveNetwork; see ValidateNetwork.
+func ResolveNetwork(n *Network) ResolvedNetwork { return resolveNetwork(n) }
+
+// ValidMountName reports whether name satisfies the mount-name grammar.
+func ValidMountName(name string) bool { return mountNameRe.MatchString(name) }
+
 // ExpandHostPath is expandHostPath for callers that need a mount's absolute
 // host path without Resolve's existence checks — describing what a config
 // grants is useful even when the directory it names is missing.

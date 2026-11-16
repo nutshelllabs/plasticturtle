@@ -45,6 +45,22 @@ type Params struct {
 	// and nothing is deleted on the way out — but it is the difference between
 	// owning a VM and borrowing the user's.
 	Persist bool `json:"persist,omitempty"`
+
+	// Held, when set, makes this a held instance: a clone the caller owns by
+	// key. There is no project, no trust check and no session watcher; a
+	// SIGTERM stops the guest and keeps its disk, and nothing but `vm delete`
+	// removes the clone. ConfigHash and Config.ProjectPath are then unused.
+	Held *Held `json:"held,omitempty"`
+}
+
+// Held is the held-lifecycle part of Params.
+type Held struct {
+	// Key is the caller's key; ProjectID must be state.HeldProjectID(Key).
+	Key string `json:"key"`
+
+	// Start boots the clone InstanceName already names instead of cloning
+	// Config.Image. A failed start keeps the clone; a failed create deletes it.
+	Start bool `json:"start,omitempty"`
 }
 
 // ParseParams decodes Params from r, validating that every required field is
@@ -163,7 +179,7 @@ func Run(ctx context.Context, p *Params, d Deps) error {
 	if d.Creds.User == "" {
 		d.Creds = sshx.DefaultCredentials()
 	}
-	if d.Trust == nil {
+	if d.Trust == nil && p.Held == nil {
 		ts, err := trust.Open(d.Store.TrustPath())
 		if err != nil {
 			return fmt.Errorf("supervisor: open trust database: %w", err)
@@ -176,6 +192,7 @@ func Run(ctx context.Context, p *Params, d Deps) error {
 		clk:       d.Clock,
 		stopped:   make(chan struct{}),
 		childDone: make(chan struct{}),
+		runStderr: &tailBuffer{max: runStderrTail},
 	}
 	return r.execute(ctx)
 }

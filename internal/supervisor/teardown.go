@@ -131,6 +131,10 @@ func (r *run) teardown(ctx context.Context) {
 }
 
 func (r *run) tearDownOnce(parent context.Context) {
+	if r.held() {
+		r.heldTeardown(parent)
+		return
+	}
 	// Logged here rather than at the call sites so that one teardown is one
 	// line, whichever watcher won the race to ask for it.
 	r.logf("teardown: %s", r.stopReason)

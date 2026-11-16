@@ -36,6 +36,9 @@ func (p *Params) validate() error {
 	if !projectIDRe.MatchString(p.ProjectID) {
 		errs = append(errs, fmt.Errorf("supervisor: malformed project id %q", p.ProjectID))
 	}
+	if p.Held != nil {
+		return p.validateHeld(errs)
+	}
 	if !state.InstanceNamePattern.MatchString(p.InstanceName) {
 		errs = append(errs, fmt.Errorf("supervisor: malformed instance name %q", p.InstanceName))
 	} else if !strings.HasPrefix(p.InstanceName, "pt-"+p.ProjectID+"-") {
@@ -75,6 +78,49 @@ func (p *Params) validate() error {
 		}
 	}
 
+	return errors.Join(append(errs, p.validatePorts()...)...)
+}
+
+// validateHeld is validate for a held instance. What it drops — the config
+// hash and the project path — a held instance does not have; what it adds is
+// the link between the key, the state ID and the clone's name, which is what
+// keeps a held clone findable and out of every interactive sweep.
+func (p *Params) validateHeld(errs []error) error {
+	if !state.HeldInstanceNamePattern.MatchString(p.InstanceName) {
+		errs = append(errs, fmt.Errorf("supervisor: malformed held instance name %q", p.InstanceName))
+	} else if !strings.HasPrefix(p.InstanceName, "pth-"+p.ProjectID+"-") {
+		errs = append(errs, fmt.Errorf("supervisor: instance name %q does not belong to %s", p.InstanceName, p.ProjectID))
+	}
+	if state.HeldProjectID(p.Held.Key) != p.ProjectID {
+		errs = append(errs, fmt.Errorf("supervisor: project id %s is not the held id of its key", p.ProjectID))
+	}
+	if p.Persist {
+		errs = append(errs, errors.New("supervisor: a held instance cannot persist"))
+	}
+	if !filepath.IsAbs(p.StateRoot) {
+		errs = append(errs, fmt.Errorf("supervisor: state root %q is not absolute", p.StateRoot))
+	}
+	if p.Config == nil {
+		errs = append(errs, errors.New("supervisor: missing config snapshot"))
+		return errors.Join(errs...)
+	}
+	if strings.TrimSpace(p.Config.Image) == "" {
+		errs = append(errs, errors.New("supervisor: config names no image"))
+	}
+	for i, m := range p.Config.Mounts {
+		if strings.TrimSpace(m.Name) == "" {
+			errs = append(errs, fmt.Errorf("supervisor: mounts[%d] has no name", i))
+		}
+		if !filepath.IsAbs(m.HostPath) {
+			errs = append(errs, fmt.Errorf("supervisor: mounts[%d] host path %q is not absolute", i, m.HostPath))
+		}
+	}
+	return errors.Join(append(errs, p.validatePorts()...)...)
+}
+
+// validatePorts checks the negotiated forwards.
+func (p *Params) validatePorts() []error {
+	var errs []error
 	seen := make(map[int]int, len(p.Ports))
 	for i, f := range p.Ports {
 		if f.VMPort < 1 || f.VMPort > maxPort {
@@ -93,5 +139,5 @@ func (p *Params) validate() error {
 		}
 		seen[f.HostPort] = i
 	}
-	return errors.Join(errs...)
+	return errs
 }

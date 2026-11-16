@@ -56,7 +56,7 @@ func newRootCmd() *cobra.Command {
 		},
 	}
 
-	root.PersistentFlags().BoolVar(&global.JSON, "json", false, "machine-readable output (list, ports)")
+	root.PersistentFlags().BoolVar(&global.JSON, "json", false, "machine-readable output (list, ports, vm)")
 	root.PersistentFlags().BoolVarP(&global.Verbose, "verbose", "v", false, "verbose output")
 
 	root.AddCommand(
@@ -65,6 +65,7 @@ func newRootCmd() *cobra.Command {
 		newShellCmd(),
 		newPortsCmd(),
 		newListCmd(),
+		newVMCmd(),
 		newSetupFirewallCmd(),
 		newSuperviseCmd(),
 		newCheckTrustCmd(),
