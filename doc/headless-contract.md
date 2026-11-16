@@ -107,7 +107,9 @@ Without `--config` it reuses the config stored at create (or at the last
 start). With `--config`, `image` must be absent or equal to the VM's image
 (else `invalid_config`). `cpu` and `memory` are re-applied with `tart set`,
 and `network` and `mounts` take effect. The firewall policy is read once at
-boot, which is why `start` takes a config at all.
+boot, which is why `start` takes a config at all. A `cpu` or `memory` the new
+config omits is not reset: the clone keeps the value an earlier config set,
+while `vm get` reports `null`. To change one, name it.
 
 On failure the clone is kept, and the VM is `stopped` with `failure` recorded.
 A running VM fails with `already_running`. A VM in `creating` or `stopping`
@@ -216,6 +218,14 @@ stdin to reach EOF. Under `--tty` the guest's terminal line discipline sits
 between the streams, stderr is merged into stdout, and byte-exactness is **not**
 promised. If the CLI's stdin is a terminal, `--tty` sizes the PTY like it and
 puts it in raw mode for the duration. No window-size changes are forwarded.
+
+As with ssh, the guest's sshd closes the channel only when the command has
+exited **and** nothing holds its stdout or stderr any more. A background
+process the command leaves behind keeps `exec` open until it closes them, so
+detach one with `</dev/null >/dev/null 2>&1 &`. `exec` sends no keepalives: a
+guest that freezes while a command runs is not noticed, and `exec` waits until
+the connection itself breaks. A caller that needs a bound applies its own
+timeout and kills `exec`.
 
 **Result object.** With `--result-fd N`, exactly one JSON line is written to
 descriptor `N`, then `N` is closed. It is one of
@@ -479,9 +489,19 @@ A reverse forward lets a guest process reach a host service: guest
 
 ## Sleep and wake
 
-**Pending: person-run.** An unattended session cannot wake the host, so this
-section is filled by [`scripts/headless-sleep-wake.sh`](../scripts/headless-sleep-wake.sh),
-which a person runs at a terminal on the Mac (`make build &&
+**In-guest state (processes, `/tmp`) survives a host sleep: yes, measured.**
+A person ran [`scripts/headless-sleep-wake.sh`](../scripts/headless-sleep-wake.sh)
+on 2026-11-16; its result block is below. Across a 139 s host sleep the guest
+kept its boot session (`kern.bootsessionuuid`), a process started before the
+sleep was still alive, and a `/tmp` marker was intact. `vm get` reported
+`running`, `ready` and a connected supervisor straight after the wake, and the
+reverse port answered at the first check, 0.3 s later. The supervisor's ssh
+connection survived that sleep (`reconnects` stayed 0), so the keepalive and
+redial described under `reverse_ports` were not needed for it; they cover a
+sleep the connection does not survive.
+
+The script cannot run unattended, because nothing can wake the host for it. A
+person runs it at a terminal on the Mac (`make build &&
 scripts/headless-sleep-wake.sh`). Using only `plasticturtle vm …`, it creates a
 held VM with a reverse port to a host stub and starts a long-lived guest
 process. It records the guest's `kern.bootsessionuuid`, `kern.boottime`,
@@ -490,28 +510,14 @@ which it checks in `pmset -g log` (NOT RUN without one). After the wake it
 records whether the boot session is the same, whether the process and a `/tmp`
 marker survived, how far `kern.boottime` moved against the sleep's length, the
 guest-minus-host clock, `vm get`, and how long until the reverse port answered.
-Then `vm stop` + `vm start`, the reverse port again, and `vm delete`. It
-inserts its result block below. Its plumbing was tested with `HSW_NO_PROMPT=1`
-(no sleep, verdict NOT RUN) against a scratch copy of this file.
+Then `vm stop` + `vm start`, the reverse port again, and `vm delete`. Each run
+inserts a result block above the marker comment at the end of this section.
 
-**The answer elf needs: does in-guest state (processes, `/tmp`) survive a host
-sleep?** Until the script has run, the current reading is **probably yes**,
-unverified:
-
-- Spike S8 recorded "same guest boot: NO" across a 72 s host sleep, but its
-  only probe was `kern.boottime`. macOS derives that from the wall clock minus
-  uptime, and uptime stops while the machine sleeps, so `kern.boottime` moves
-  after any sleep without a reboot.
-- Everything else S8 saw says no reboot happened: `tart run` and the firewall
-  shim kept their PIDs, ssh answered 0.1 s after the wake, and the guest's
-  clock had been corrected (0 s from the host's).
-- What S8 did not measure is the supervisor's own ssh connection. That is why
-  the supervisor keeps it alive with keepalives and redials (see
-  `reverse_ports`) instead of assuming it survives.
-
-The script settles it by comparing `kern.bootsessionuuid`, which changes only
-on a reboot, and by checking that a process started before the sleep is still
-alive.
+`kern.boottime` is not evidence of a reboot. Spike S8 recorded "same guest
+boot: NO" across a 72 s host sleep from that probe alone, but macOS derives
+`kern.boottime` from the wall clock minus uptime, and uptime stops while the
+machine sleeps, so it moves after any sleep. In the run below it moved 139 s
+against a 139 s sleep, with the boot session unchanged.
 
 **Sleep/wake, person-run 2026-11-16 14:44: RAN. In-guest state survives a host sleep: YES. reverse_ports recovered by itself: yes, 0.3 s.**
 
