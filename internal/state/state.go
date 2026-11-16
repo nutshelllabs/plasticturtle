@@ -129,6 +129,15 @@ type Failure struct {
 	Message string `json:"message"`
 }
 
+// SupervisorConn is a held supervisor's own ssh connection, the one that
+// carries its reverse forwards. It describes the current supervisor only: a
+// boot starts it over.
+type SupervisorConn struct {
+	Connected      bool       `json:"connected"`
+	Reconnects     int        `json:"reconnects"`
+	LastDisconnect *time.Time `json:"lastDisconnect,omitempty"`
+}
+
 // Instance is the current instance record for a project.
 type Instance struct {
 	InstanceName string        `json:"instanceName"`
@@ -188,6 +197,10 @@ type Instance struct {
 	// Graceful reports whether the last stop was the guest's own shutdown
 	// (true) or tart's power-off fallback (false).
 	Graceful bool `json:"graceful,omitempty"`
+
+	// Conn is the supervisor's connection state; nil before its first
+	// connection.
+	Conn *SupervisorConn `json:"supervisorConn,omitempty"`
 }
 
 // Held reports whether the record is a held instance.

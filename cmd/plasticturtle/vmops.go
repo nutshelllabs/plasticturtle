@@ -105,6 +105,17 @@ type vmView struct {
 	Network   vmNetwork      `json:"network"`
 	CreatedAt time.Time      `json:"created_at"`
 	Failure   *state.Failure `json:"failure"`
+
+	ReversePorts []headless.ReversePort `json:"reverse_ports"`
+	Supervisor   vmSupervisor           `json:"supervisor"`
+}
+
+// vmSupervisor is the supervisor's own ssh connection, which carries the
+// reverse forwards.
+type vmSupervisor struct {
+	Connected      bool       `json:"connected"`
+	Reconnects     int        `json:"reconnects"`
+	LastDisconnect *time.Time `json:"last_disconnect"`
 }
 
 type vmBooted struct {
@@ -365,7 +376,7 @@ func (v *vmEnv) launch(id string, inst *state.Instance, cfg *headless.Config, st
 		InstanceName: inst.InstanceName,
 		Config:       cfg.Resolved(),
 		StateRoot:    v.store.Root,
-		Held:         &supervisor.Held{Key: inst.Key, Start: start},
+		Held:         &supervisor.Held{Key: inst.Key, Start: start, ReversePorts: cfg.ReversePorts},
 	})
 	if err != nil {
 		return internalf("%v", err)
@@ -622,6 +633,7 @@ func (v *vmEnv) views(ctx context.Context, recs []*state.Instance) ([]vmView, er
 		if out[i].State == string(state.StateRunning) && !running[inst.VM()] {
 			// The supervisor has not noticed yet; tart is the fresher witness.
 			out[i].State, out[i].IP = string(state.StateStopped), nil
+			out[i].Supervisor.Connected = false
 		}
 		if out[i].State != string(state.StateRunning) || inst.VMIP == "" {
 			continue
@@ -645,6 +657,15 @@ func view(inst *state.Instance) vmView {
 		CreatedAt: inst.CreatedAt,
 		Failure:   inst.Failure,
 		Network:   vmNetwork{Allow: []string{}},
+
+		ReversePorts: []headless.ReversePort{},
+	}
+	if c := inst.Conn; c != nil {
+		out.Supervisor = vmSupervisor{
+			Connected:      c.Connected && inst.State == state.StateRunning,
+			Reconnects:     c.Reconnects,
+			LastDisconnect: c.LastDisconnect,
+		}
 	}
 	if inst.VMIP != "" && inst.State == state.StateRunning {
 		ip := inst.VMIP
@@ -656,6 +677,7 @@ func view(inst *state.Instance) vmView {
 			out.Network.Policy = cfg.Network.Policy
 			out.Network.Allow = append(out.Network.Allow, cfg.Network.Allow...)
 		}
+		out.ReversePorts = append(out.ReversePorts, cfg.ReversePorts...)
 	}
 	return out
 }

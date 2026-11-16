@@ -188,9 +188,15 @@ func (r *run) execute(ctx context.Context) error {
 	//
 	// A held instance has no sessions to count: it runs until it is told to
 	// stop or its VM dies, both of which the other two watchers already see.
+	//
+	// What it has instead is its ssh connection to keep: the reverse forwards
+	// ride it, so a dropped connection is redialed rather than reported.
 	if !r.held() {
 		watchers.Add(1)
 		go func() { defer watchers.Done(); r.watchSessions() }()
+	} else {
+		watchers.Add(1)
+		go func() { defer watchers.Done(); r.maintainConn() }()
 	}
 	watchers.Wait()
 
@@ -232,6 +238,7 @@ func (r *run) claim() error {
 		}
 		inst.InstanceName = r.p.InstanceName
 		r.stampHeld(inst)
+		inst.Conn = nil // a previous supervisor's connection
 		inst.VMName = r.vmName()
 		inst.Persist = r.p.Persist
 		inst.ProjectPath = r.p.Config.ProjectPath
@@ -258,6 +265,9 @@ func (r *run) publish() error {
 		inst.VMIP = r.vmIP
 		inst.VMPID = r.vmPID
 		inst.Ports = portMaps(r.p.Ports)
+		if r.held() {
+			inst.Conn = &state.SupervisorConn{Connected: true}
+		}
 		return nil
 	})
 }

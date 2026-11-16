@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/kenkeiter/plasticturtle/internal/headless"
 	"github.com/kenkeiter/plasticturtle/internal/state"
 )
 
@@ -96,6 +97,9 @@ func (p *Params) validateHeld(errs []error) error {
 	}
 	if p.Persist {
 		errs = append(errs, errors.New("supervisor: a held instance cannot persist"))
+	}
+	if err := headless.ValidateReversePorts(p.Held.ReversePorts); err != nil {
+		errs = append(errs, fmt.Errorf("supervisor: %w", err))
 	}
 	if !filepath.IsAbs(p.StateRoot) {
 		errs = append(errs, fmt.Errorf("supervisor: state root %q is not absolute", p.StateRoot))

@@ -92,6 +92,7 @@ func (f *fakeSup) boot(p *supervisor.Params, pid int, mode string) {
 			f.t.Errorf("run: %v", err)
 		}
 		inst.State, inst.VMIP = state.StateRunning, "192.168.64.20"
+		inst.Conn = &state.SupervisorConn{Connected: true}
 	})
 	if mode != "" {
 		f.kill(pid)
@@ -269,7 +270,7 @@ func TestVMLifecycle(t *testing.T) {
 	if n := g["network"].(map[string]any); n["policy"] != "restricted" || !reflect.DeepEqual(n["allow"], []any{"github.com"}) {
 		t.Errorf("get network = %v", n)
 	}
-	for _, k := range []string{"key", "name", "image", "state", "ready", "ip", "cpu", "memory", "network", "created_at", "failure"} {
+	for _, k := range []string{"key", "name", "image", "state", "ready", "ip", "cpu", "memory", "network", "created_at", "failure", "reverse_ports", "supervisor"} {
 		if _, ok := g[k]; !ok {
 			t.Errorf("get lacks %q", k)
 		}
@@ -353,6 +354,36 @@ func TestVMStartFailureKeepsClone(t *testing.T) {
 	w.wantOK("", "start", "--key", "k")
 	if g := w.wantOK("", "get", "--key", "k"); g["failure"] != nil {
 		t.Errorf("failure survived a successful start: %v", g)
+	}
+}
+
+func TestVMReversePorts(t *testing.T) {
+	w := newVMWorld(t)
+	w.wantCode(headless.CodeInvalidConfig, `{"image":"base","network":{"policy":"open"},"reverse_ports":[{"vm_port":80,"host_port":8080}]}`,
+		"create", "--key", "k", "--config", "-")
+
+	w.wantOK(`{"image":"base","network":{"policy":"open"},"reverse_ports":[{"vm_port":7070,"host_port":8080}]}`, "create", "--key", "k", "--config", "-")
+	w.sup.mu.Lock()
+	var sent []headless.ReversePort
+	for _, p := range w.sup.params {
+		sent = p.Held.ReversePorts
+	}
+	w.sup.mu.Unlock()
+	if want := []headless.ReversePort{{VMPort: 7070, HostPort: 8080}}; !reflect.DeepEqual(sent, want) {
+		t.Errorf("supervisor got reverse ports %v, want %v", sent, want)
+	}
+
+	g := w.wantOK("", "get", "--key", "k")
+	if want := []any{map[string]any{"vm_port": 7070.0, "host_port": 8080.0}}; !reflect.DeepEqual(g["reverse_ports"], want) {
+		t.Errorf("get reverse_ports = %v, want %v", g["reverse_ports"], want)
+	}
+	if want := map[string]any{"connected": true, "reconnects": 0.0, "last_disconnect": nil}; !reflect.DeepEqual(g["supervisor"], want) {
+		t.Errorf("get supervisor = %v, want %v", g["supervisor"], want)
+	}
+
+	w.wantOK("", "stop", "--key", "k")
+	if g := w.wantOK("", "get", "--key", "k"); g["supervisor"].(map[string]any)["connected"] != false {
+		t.Errorf("supervisor after stop = %v, want not connected", g["supervisor"])
 	}
 }
 

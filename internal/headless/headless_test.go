@@ -53,6 +53,7 @@ func TestParseConfig(t *testing.T) {
 		`{"image":"base","network":{"policy":"open"}}`,
 		`{"image":"ghcr.io/x/y:1","cpu":2,"memory":4096,"network":{"policy":"restricted","allow":["GitHub.com.","*.Example.com"]},"mounts":[{"name":"src","host_path":"` + dir + `","read_only":true}]}`,
 		`{"image":"base","network":{"policy":"restricted"}}`,
+		`{"image":"base","network":{"policy":"open"},"reverse_ports":[{"vm_port":1024,"host_port":1},{"vm_port":65535,"host_port":65535},{"vm_port":2000,"host_port":1}]}`,
 	}
 	for _, in := range good {
 		if _, err := ParseConfig(strings.NewReader(in), true); err != nil {
@@ -79,6 +80,13 @@ func TestParseConfig(t *testing.T) {
 		`{"image":"base","network":{"policy":"open"},"mounts":[{"name":"a","host_path":"` + dir + `/missing"}]}`,
 		`{"image":"base","network":{"policy":"open"},"mounts":[{"name":"a","host_path":"` + file + `"}]}`,
 		`{"image":"base","network":{"policy":"open"},"mounts":[{"name":"a","host_path":"` + dir + `"},{"name":"a","host_path":"` + dir + `"}]}`,
+		`{"image":"base","network":{"policy":"open"},"reverse_ports":[{"vm_port":1023,"host_port":80}]}`,  // privileged guest port
+		`{"image":"base","network":{"policy":"open"},"reverse_ports":[{"vm_port":65536,"host_port":80}]}`, // out of range
+		`{"image":"base","network":{"policy":"open"},"reverse_ports":[{"host_port":80}]}`,                 // vm_port missing
+		`{"image":"base","network":{"policy":"open"},"reverse_ports":[{"vm_port":2000,"host_port":0}]}`,
+		`{"image":"base","network":{"policy":"open"},"reverse_ports":[{"vm_port":2000,"host_port":65536}]}`,
+		`{"image":"base","network":{"policy":"open"},"reverse_ports":[{"vm_port":2000,"host_port":1},{"vm_port":2000,"host_port":2}]}`,
+		`{"image":"base","network":{"policy":"open"},"reverse_ports":[{"vm_port":2000,"host_port":1,"host":"0.0.0.0"}]}`,
 	}
 	for _, in := range bad {
 		_, err := ParseConfig(strings.NewReader(in), true)
@@ -91,8 +99,13 @@ func TestParseConfig(t *testing.T) {
 	if err != nil {
 		t.Fatalf("start config without image: %v", err)
 	}
-	if got := strings.Join(c.Network.Allow, ","); got != "github.com,*.example.com" || c.Mounts == nil {
-		t.Errorf("normalized = %+v, want lowercased domains and non-nil mounts", c)
+	if got := strings.Join(c.Network.Allow, ","); got != "github.com,*.example.com" || c.Mounts == nil || c.ReversePorts == nil {
+		t.Errorf("normalized = %+v, want lowercased domains and non-nil mounts and reverse_ports", c)
+	}
+
+	_, err = ParseConfig(strings.NewReader(`{"image":"base","network":{"policy":"open"},"reverse_ports":[{"vm_port":22,"host_port":80}]}`), true)
+	if err == nil || !strings.Contains(err.Error(), "privileged") {
+		t.Errorf("privileged vm_port error = %v, want it to say why", err)
 	}
 }
 

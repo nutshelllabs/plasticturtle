@@ -20,27 +20,28 @@ const ContractVersion = 1
 type Code string
 
 const (
-	CodeUsage               Code = "usage"
-	CodeInvalidArgument     Code = "invalid_argument"
-	CodeInvalidConfig       Code = "invalid_config"
-	CodeUnknownKey          Code = "unknown_key"
-	CodeAlreadyExists       Code = "already_exists"
-	CodeAlreadyRunning      Code = "already_running"
-	CodeNotRunning          Code = "not_running"
-	CodeBusy                Code = "busy"
-	CodeImageNotFound       Code = "image_not_found"
-	CodeImageInUse          Code = "image_in_use"
-	CodeFirewallUnavailable Code = "firewall_unavailable"
-	CodeFirewallRefused     Code = "firewall_refused"
-	CodeVMLimit             Code = "vm_limit"
-	CodeBootFailed          Code = "boot_failed"
-	CodeTartFailed          Code = "tart_failed"
-	CodeGuestUnreachable    Code = "guest_unreachable"
-	CodeEnvRefused          Code = "env_refused"
-	CodeArgumentTooLarge    Code = "argument_too_large"
-	CodeWorkdirNotFound     Code = "workdir_not_found"
-	CodeTransportLost       Code = "transport_lost"
-	CodeInternal            Code = "internal"
+	CodeUsage                  Code = "usage"
+	CodeInvalidArgument        Code = "invalid_argument"
+	CodeInvalidConfig          Code = "invalid_config"
+	CodeUnknownKey             Code = "unknown_key"
+	CodeAlreadyExists          Code = "already_exists"
+	CodeAlreadyRunning         Code = "already_running"
+	CodeNotRunning             Code = "not_running"
+	CodeBusy                   Code = "busy"
+	CodeImageNotFound          Code = "image_not_found"
+	CodeImageInUse             Code = "image_in_use"
+	CodeFirewallUnavailable    Code = "firewall_unavailable"
+	CodeFirewallRefused        Code = "firewall_refused"
+	CodeVMLimit                Code = "vm_limit"
+	CodeBootFailed             Code = "boot_failed"
+	CodeTartFailed             Code = "tart_failed"
+	CodeReversePortUnavailable Code = "reverse_port_unavailable"
+	CodeGuestUnreachable       Code = "guest_unreachable"
+	CodeEnvRefused             Code = "env_refused"
+	CodeArgumentTooLarge       Code = "argument_too_large"
+	CodeWorkdirNotFound        Code = "workdir_not_found"
+	CodeTransportLost          Code = "transport_lost"
+	CodeInternal               Code = "internal"
 )
 
 // Codes is every code the contract defines, in the order the contract
@@ -51,7 +52,7 @@ func Codes() []Code {
 		CodeAlreadyExists, CodeAlreadyRunning, CodeNotRunning, CodeBusy,
 		CodeImageNotFound, CodeImageInUse, CodeFirewallUnavailable,
 		CodeFirewallRefused, CodeVMLimit, CodeBootFailed, CodeTartFailed,
-		CodeGuestUnreachable, CodeEnvRefused, CodeArgumentTooLarge,
+		CodeReversePortUnavailable, CodeGuestUnreachable, CodeEnvRefused, CodeArgumentTooLarge,
 		CodeWorkdirNotFound, CodeTransportLost, CodeInternal,
 	}
 }

@@ -2,17 +2,23 @@ package sshx
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"sync"
 )
 
-// Tunnel is a live local forward.
+// Tunnel is a live forward: a local one (host listener, dial in the guest) or
+// a reverse one (guest listener, dial on the host). Both share the accept, pipe
+// and close machinery; they differ only in their listener and their dial.
 type Tunnel struct {
 	client     *Client
 	ln         net.Listener
 	remoteAddr string
+
+	// dial opens the far side of one accepted connection.
+	dial func() (net.Conn, error)
 
 	// candidates are the guest-side addresses to try, in order. chosen latches
 	// whichever last answered, so the cost of trying a dead one is paid once
@@ -147,6 +153,16 @@ func (c *Client) ForwardAny(ctx context.Context, hostAddr string, remoteAddrs []
 		logf:       logf,
 		conns:      map[io.Closer]struct{}{},
 	}
+	t.dial = t.dialGuest
+	if err := t.start(ctx); err != nil {
+		return nil, fmt.Errorf("forward listen %s: %w", hostAddr, err)
+	}
+	return t, nil
+}
+
+// start serves the listener and ties the tunnel's lifetime to its client and,
+// when ctx is not nil, to ctx. On error the tunnel is already closed.
+func (t *Tunnel) start(ctx context.Context) error {
 	// The accept goroutine is counted before the tunnel becomes reachable by
 	// anyone who could Close it: a Wait that observes a zero counter and then
 	// races an Add is a WaitGroup misuse panic, not merely a lost goroutine.
@@ -156,23 +172,25 @@ func (c *Client) ForwardAny(ctx context.Context, hostAddr string, remoteAddrs []
 	// The tunnel's lifetime is the caller's context as well as its own Close:
 	// the supervisor cancels one context on teardown and expects every forward
 	// to go with it.
-	stop := context.AfterFunc(ctx, func() { _ = t.Close() })
-	t.mu.Lock()
-	alreadyClosed := t.closed
-	if !alreadyClosed {
-		t.stopCtx = stop
-	}
-	t.mu.Unlock()
-	if alreadyClosed {
-		// ctx was already done and the callback beat us here.
-		stop()
+	if ctx != nil {
+		stop := context.AfterFunc(ctx, func() { _ = t.Close() })
+		t.mu.Lock()
+		alreadyClosed := t.closed
+		if !alreadyClosed {
+			t.stopCtx = stop
+		}
+		t.mu.Unlock()
+		if alreadyClosed {
+			// ctx was already done and the callback beat us here.
+			stop()
+		}
 	}
 
-	if !c.track(t) {
+	if !t.client.track(t) {
 		_ = t.Close()
-		return nil, fmt.Errorf("forward listen %s: client is closed", hostAddr)
+		return errors.New("client is closed")
 	}
-	return t, nil
+	return nil
 }
 
 // accept serves the listener until Close (or the context) shuts it down.
@@ -209,11 +227,11 @@ func (t *Tunnel) handle(local net.Conn) {
 		_ = local.Close()
 	}()
 
-	remote, err := t.dialGuest()
+	remote, err := t.dial()
 	if err != nil {
-		// Logged rather than fatal: the guest service may simply not be up
-		// yet, and killing the listener would turn a transient into a restart.
-		t.logf("tunnel %s -> %s: dial in guest failed: %v", t.ln.Addr(), t.remoteAddr, err)
+		// Logged rather than fatal: the far service may simply not be up yet,
+		// and killing the listener would turn a transient into a restart.
+		t.logf("tunnel %s -> %s: dial failed: %v", t.ln.Addr(), t.remoteAddr, err)
 		return
 	}
 	if !t.add(remote) {

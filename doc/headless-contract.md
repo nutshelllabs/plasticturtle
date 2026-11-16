@@ -146,7 +146,9 @@ and removes the VM's state.
   "cpu": 4, "memory": 8192,
   "network": {"policy": "restricted", "allow": ["github.com"]},
   "created_at": "2026-11-15T12:00:00Z",
-  "failure": null
+  "failure": null,
+  "reverse_ports": [{"vm_port": 18080, "host_port": 8080}],
+  "supervisor": {"connected": true, "reconnects": 0, "last_disconnect": null}
 }
 ```
 
@@ -160,6 +162,13 @@ and removes the VM's state.
   the image.
 - `failure` is `{"code","message"}` for the last failed boot or unexpected
   stop, and `null` otherwise. A successful `start` clears it.
+- `reverse_ports` is the config's list (`[]` when it has none).
+- `supervisor` is the supervisor's own ssh connection, which carries the
+  reverse forwards (see `reverse_ports`). `connected` is `true` only while the
+  VM is `running` and that connection is up. `reconnects` counts redials since
+  the last boot, and `last_disconnect` is when the connection was last lost,
+  `null` if it never was. A boot starts both over. A stop keeps them, so a
+  stopped VM reports its last run's.
 
 ### `vm list`
 
@@ -290,6 +299,7 @@ fields, a second value after the object, and unreadable stdin all fail with
 | `memory` | integer ≥ 512 | no | MiB; absent inherits the image's |
 | `network` | object | **yes** | `{"policy":"open"}` or `{"policy":"restricted","allow":[…]}` |
 | `mounts` | array | no (default `[]`) | directory shares, see below |
+| `reverse_ports` | array | no (default `[]`) | guest-to-host forwards, see `reverse_ports` |
 
 `network.allow` is allowed only under `restricted`. Each entry is an exact
 domain (`github.com`) or a single leading wildcard label
@@ -325,7 +335,7 @@ an error is one line on stderr.
 |---|---|
 | `usage` | the command line is malformed: unknown verb or flag, missing `--key` or `--config` |
 | `invalid_argument` | a flag value is unacceptable: a `--key` that is empty, over 256 bytes, not UTF-8, or holds a control character |
-| `invalid_config` | the config is unreadable, not strict JSON, or invalid, or `start --config` names a different image |
+| `invalid_config` | the config is unreadable, not strict JSON, or invalid (including a `reverse_ports` `vm_port` below 1024), or `start --config` names a different image |
 | `unknown_key` | no VM has this key |
 | `already_exists` | `create` for a key that already has a VM |
 | `already_running` | `start` for a VM that is running |
@@ -338,6 +348,7 @@ an error is one line on stderr.
 | `vm_limit` | the host already runs as many macOS guests as Virtualization.framework allows |
 | `boot_failed` | the VM did not come up: no address, no ssh, a timeout, or `tart run` exiting otherwise |
 | `tart_failed` | a tart command failed, or a running VM's `tart run` exited on its own |
+| `reverse_port_unavailable` | `create`/`start`: the guest's sshd refused a `reverse_ports` forward (its `vm_port` is taken in the guest, or forwarding is disabled) |
 | `guest_unreachable` | `exec`: the ssh dial or handshake failed, or the guest would not open a session, a PTY or the command; nothing ran |
 | `env_refused` | `exec`: the guest's sshd refused an `--env`/`--env-from` variable (not in `AcceptEnv`); nothing ran |
 | `argument_too_large` | `exec`: the command string is over `MaxCommandBytes`; refused before dialing |
@@ -411,11 +422,95 @@ M-series Mac. See `spikes/elf-tart-engine/findings.md`.
 | `vm exec` of a trivial command, end to end (process start, dial, run) | 0.24–0.27 s |
 | `vm exec` 100 MiB, byte-exact (sha-256 equal) | host→guest 0.9 s, guest→host 0.46 s, round trip through `cat` 0.66 s |
 | `vm exec` concurrency | 8 concurrent 3 s execs on one VM: all exit 0, 3.5 s wall |
+| `reverse_ports` recovery after the supervisor's `sshd-session` is killed in the guest | answered at the first `vm exec … curl` after the kill, 0.28 s later (limit tested: 15 s); `reconnects` 1 |
+| `reverse_ports` after `vm stop` + `vm start` | answered at the first `vm exec … curl` after `start` returned |
 
 ## `reverse_ports`
 
-Added by plasticturtle-cve.3.
+A reverse forward lets a guest process reach a host service: guest
+`127.0.0.1:<vm_port>` connects to host `127.0.0.1:<host_port>`.
+
+```json
+"reverse_ports": [{"vm_port": 18080, "host_port": 8080}]
+```
+
+| field | rule |
+|---|---|
+| `vm_port` | 1024–65535, unique within the list |
+| `host_port` | 1–65535; several entries may share one |
+
+- **Loopback only, at both ends.** The guest listens on `127.0.0.1` only and
+  the host dials `127.0.0.1` only. Neither address is configurable, so a
+  forward can never publish a guest port on the guest's network or aim the
+  guest at another host address.
+- **Port floor.** sshd binds a remote forward as the login user, which cannot
+  listen on a privileged port, so a `vm_port` below 1024 is refused as
+  `invalid_config` rather than failing in the guest.
+- **How it works.** Once the guest is ready, the supervisor sends a
+  `tcpip-forward` request for each entry on its own ssh connection. For every
+  connection the guest accepts it dials the host port and pipes the bytes both
+  ways. A host dial that fails (nothing listening yet) closes that one guest
+  connection and is logged in the supervisor log; the forward stays up.
+- **Refused at boot.** If the guest's sshd refuses a forward (the `vm_port` is
+  already taken in the guest, say), the boot fails with
+  `reverse_port_unavailable`: `create` removes the clone and the record, and
+  `start` leaves the VM `stopped` with the failure, as for any failed boot.
+  The image's sshd defaults are `AllowTcpForwarding yes`, `PermitListen any`
+  and `GatewayPorts no` (spike S3h).
+- **The firewall does not apply.** The traffic rides the ssh connection, not
+  the guest's network, so a `restricted` policy neither blocks it nor needs
+  the host port in its allowlist (S3h, S4). A host service reachable this way
+  is reachable by anything running in the guest.
+- **It comes back by itself.** The supervisor sends `keepalive@openssh.com`
+  (with want-reply) every 5 s. A keepalive still unanswered 5 s after it was
+  sent is a miss; at 2 misses in a row, or as soon as the connection ends, the
+  supervisor drops the connection and redials while the VM is running, backing
+  off from 0.25 s to 2 s between attempts and never giving up. A failed dial
+  re-reads the guest's address. After each dial it requests every forward
+  again; a refusal there (the old connection's sshd still holds the port) is
+  retried the same way. A connection the guest closes is noticed at once, and a
+  guest that goes silent within about 15 s. `vm get`'s `supervisor` reports the
+  state. `vm stop` + `vm start` starts a new supervisor, which sets every
+  forward up again.
+- **Measured.** Killing the guest's `sshd-session` that owns the listener: the
+  forward answered again 0.28 s later, at the first check (see Measured
+  limits). A guest connection that was mid-transfer when the connection
+  dropped is lost; new connections work once the redial is done.
 
 ## Sleep and wake
 
-Added by plasticturtle-cve.3.
+**Pending: person-run.** An unattended session cannot wake the host, so this
+section is filled by [`scripts/headless-sleep-wake.sh`](../scripts/headless-sleep-wake.sh),
+which a person runs at a terminal on the Mac (`make build &&
+scripts/headless-sleep-wake.sh`). Using only `plasticturtle vm …`, it creates a
+held VM with a reverse port to a host stub and starts a long-lived guest
+process. It records the guest's `kern.bootsessionuuid`, `kern.boottime`,
+`kern.waketime` and uptime, then asks for a host sleep of at least 2 minutes,
+which it checks in `pmset -g log` (NOT RUN without one). After the wake it
+records whether the boot session is the same, whether the process and a `/tmp`
+marker survived, how far `kern.boottime` moved against the sleep's length, the
+guest-minus-host clock, `vm get`, and how long until the reverse port answered.
+Then `vm stop` + `vm start`, the reverse port again, and `vm delete`. It
+inserts its result block below. Its plumbing was tested with `HSW_NO_PROMPT=1`
+(no sleep, verdict NOT RUN) against a scratch copy of this file.
+
+**The answer elf needs: does in-guest state (processes, `/tmp`) survive a host
+sleep?** Until the script has run, the current reading is **probably yes**,
+unverified:
+
+- Spike S8 recorded "same guest boot: NO" across a 72 s host sleep, but its
+  only probe was `kern.boottime`. macOS derives that from the wall clock minus
+  uptime, and uptime stops while the machine sleeps, so `kern.boottime` moves
+  after any sleep without a reboot.
+- Everything else S8 saw says no reboot happened: `tart run` and the firewall
+  shim kept their PIDs, ssh answered 0.1 s after the wake, and the guest's
+  clock had been corrected (0 s from the host's).
+- What S8 did not measure is the supervisor's own ssh connection. That is why
+  the supervisor keeps it alive with keepalives and redials (see
+  `reverse_ports`) instead of assuming it survives.
+
+The script settles it by comparing `kern.bootsessionuuid`, which changes only
+on a reboot, and by checking that a process started before the sleep is still
+alive.
+
+<!-- headless-sleep-wake.sh inserts its result above this line -->

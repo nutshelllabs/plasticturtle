@@ -32,6 +32,9 @@ type TestServer struct {
 	onWinch func(windowChangePayload)
 	// onTerminfo answers the terminfo negotiation. See setTerminfoHandler.
 	onTerminfo func(cmd string, stdin io.Reader) int
+	// ignoreKeepalives leaves keepalive@openssh.com requests unanswered, the
+	// way a guest that has stopped responding does.
+	ignoreKeepalives bool
 
 	closeOnce sync.Once
 	closeErr  error
@@ -199,6 +202,35 @@ func isTerminfoCommand(cmd string) bool {
 	return cmd == terminfoInstallCommand || strings.HasPrefix(cmd, "infocmp ")
 }
 
+// SetIgnoreKeepalives makes the server stop answering keepalive@openssh.com
+// requests (on) or answer them again (off).
+func (s *TestServer) SetIgnoreKeepalives(on bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ignoreKeepalives = on
+}
+
+func (s *TestServer) ignoringKeepalives() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.ignoreKeepalives
+}
+
+// DropConnections closes every live connection and keeps the server
+// listening, which is what a guest whose sshd-session was killed looks like to
+// a client: the connection ends, and a redial succeeds.
+func (s *TestServer) DropConnections() {
+	s.mu.Lock()
+	conns := make([]net.Conn, 0, len(s.conns))
+	for c := range s.conns {
+		conns = append(conns, c)
+	}
+	s.mu.Unlock()
+	for _, c := range conns {
+		_ = c.Close()
+	}
+}
+
 // Close stops the server.
 func (s *TestServer) Close() error {
 	s.closeOnce.Do(func() {
@@ -264,7 +296,8 @@ func (s *TestServer) handshake(nConn net.Conn) {
 	}
 	defer sConn.Close()
 
-	go ssh.DiscardRequests(reqs)
+	s.wg.Add(1)
+	go s.globalRequests(sConn, reqs)
 	for newCh := range chans {
 		switch newCh.ChannelType() {
 		case "session":
@@ -279,8 +312,118 @@ func (s *TestServer) handshake(nConn net.Conn) {
 	}
 }
 
+// globalRequests answers the connection-level requests: tcpip-forward and its
+// cancel (RFC 4254 §7.1), served by listening on the requested address in this
+// process, and keepalive@openssh.com, refused as sshd refuses it unless
+// SetIgnoreKeepalives is on. A refused bind is a refused forward, which is how
+// a test makes a forward fail: occupy the port first. Every listener closes
+// with the connection.
+func (s *TestServer) globalRequests(conn *ssh.ServerConn, reqs <-chan *ssh.Request) {
+	defer s.wg.Done()
+	listeners := map[string]net.Listener{}
+	defer func() {
+		for _, ln := range listeners {
+			_ = ln.Close()
+		}
+	}()
+	for req := range reqs {
+		switch req.Type {
+		case "keepalive@openssh.com":
+			if s.ignoringKeepalives() {
+				continue
+			}
+			if req.WantReply {
+				_ = req.Reply(false, nil)
+			}
+		case "tcpip-forward":
+			var p forwardPayload
+			ok := ssh.Unmarshal(req.Payload, &p) == nil
+			var ln net.Listener
+			if ok {
+				var err error
+				ln, err = net.Listen("tcp", net.JoinHostPort(p.Addr, fmt.Sprint(p.Port)))
+				ok = err == nil
+			}
+			if !ok {
+				if req.WantReply {
+					_ = req.Reply(false, nil)
+				}
+				continue
+			}
+			key := net.JoinHostPort(p.Addr, fmt.Sprint(p.Port))
+			listeners[key] = ln
+			if req.WantReply {
+				_ = req.Reply(true, nil)
+			}
+			s.wg.Add(1)
+			go s.serveForward(conn, ln, p)
+		case "cancel-tcpip-forward":
+			var p forwardPayload
+			ok := ssh.Unmarshal(req.Payload, &p) == nil
+			key := net.JoinHostPort(p.Addr, fmt.Sprint(p.Port))
+			if ln, found := listeners[key]; ok && found {
+				_ = ln.Close()
+				delete(listeners, key)
+			} else {
+				ok = false
+			}
+			if req.WantReply {
+				_ = req.Reply(ok, nil)
+			}
+		default:
+			if req.WantReply {
+				_ = req.Reply(false, nil)
+			}
+		}
+	}
+}
+
+// serveForward opens a forwarded-tcpip channel back to the client for every
+// connection ln accepts, as sshd does for a remote forward.
+func (s *TestServer) serveForward(conn *ssh.ServerConn, ln net.Listener, p forwardPayload) {
+	defer s.wg.Done()
+	for {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		s.wg.Add(1)
+		go func() {
+			defer s.wg.Done()
+			defer c.Close()
+			orig := c.RemoteAddr().(*net.TCPAddr)
+			ch, reqs, err := conn.OpenChannel("forwarded-tcpip", ssh.Marshal(forwardedTCPPayload{
+				Addr: p.Addr, Port: p.Port, OrigAddr: orig.IP.String(), OrigPort: uint32(orig.Port),
+			}))
+			if err != nil {
+				return
+			}
+			defer ch.Close()
+			go ssh.DiscardRequests(reqs)
+			done := make(chan struct{})
+			go func() { defer close(done); pipe(ch, c) }()
+			select {
+			case <-done:
+			case <-s.closed:
+			}
+		}()
+	}
+}
+
 // The wire payloads of the requests this server understands, in the field
 // order RFC 4254 defines for them.
+type forwardPayload struct {
+	Addr string
+	Port uint32
+}
+
+type forwardedTCPPayload struct {
+	Addr     string
+	Port     uint32
+	OrigAddr string
+	OrigPort uint32
+}
+
 type execPayload struct{ Command string }
 
 type ptyPayload struct {

@@ -146,6 +146,9 @@ func (r *run) boot(ctx, vmCtx context.Context) error {
 		if err := r.waitGuestReady(bootCtx, addr); err != nil {
 			return err
 		}
+		if err := r.openReverse(cl); err != nil {
+			return err
+		}
 	}
 
 	return r.openTunnels(ctx)

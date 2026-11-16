@@ -99,6 +99,15 @@ const (
 	// TERM, never a slower prompt.
 	GuestProbeTimeout = 5 * time.Second
 
+	// KeepaliveInterval is how often a held supervisor sends
+	// keepalive@openssh.com on its own ssh connection. A keepalive still
+	// unanswered GuestProbeTimeout after it was sent is a miss, counted at each
+	// tick, and KeepaliveMisses in a row end the connection and start a redial.
+	// That bounds noticing a silent guest to about 15 s; a connection the guest
+	// closes is noticed at once.
+	KeepaliveInterval = 5 * time.Second
+	KeepaliveMisses   = 2
+
 	// ExecDialTimeout bounds `vm exec`'s own dial and handshake, and its
 	// workdir probe. Generous next to GuestProbeTimeout: a held guest that
 	// passed its readiness gate answers in about a second, and a caller would

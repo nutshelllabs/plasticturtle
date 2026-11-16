@@ -61,6 +61,12 @@ type Client struct {
 	tunnels map[*Tunnel]struct{}
 	closed  bool
 
+	// waitOnce/waitDone/waitErr let any number of callers wait for the
+	// connection to end; crypto/ssh's own Wait may be called only once.
+	waitOnce sync.Once
+	waitDone chan struct{}
+	waitErr  error
+
 	// once/closeErr memoize the teardown so that repeated Close calls —
 	// Client.Close is reachable from both the supervisor's teardown and a
 	// deferred close on the error path — agree on what happened, and so the
@@ -128,7 +134,29 @@ func Dial(ctx context.Context, addr string, creds Credentials) (*Client, error) 
 		return nil, fmt.Errorf("ssh handshake %s: %w", addr, ctx.Err())
 	}
 
-	return &Client{conn: ssh.NewClient(sc, chans, reqs), tunnels: map[*Tunnel]struct{}{}}, nil
+	return &Client{conn: ssh.NewClient(sc, chans, reqs), tunnels: map[*Tunnel]struct{}{}, waitDone: make(chan struct{})}, nil
+}
+
+// Done is closed once the connection has ended, for whatever reason: the
+// guest closed it, the transport failed, or Close was called.
+func (c *Client) Done() <-chan struct{} {
+	c.waitOnce.Do(func() {
+		go func() {
+			c.waitErr = c.conn.Wait()
+			close(c.waitDone)
+		}()
+	})
+	return c.waitDone
+}
+
+// Keepalive sends OpenSSH's keepalive@openssh.com global request with
+// want-reply and waits for the answer. Any answer, including the failure reply
+// sshd gives a request it does not implement, proves the connection alive; an
+// error means it is gone. It blocks for as long as the peer does not answer,
+// so a caller bounds it by closing the client.
+func (c *Client) Keepalive() error {
+	_, _, err := c.conn.SendRequest("keepalive@openssh.com", true, nil)
+	return err
 }
 
 // DialWithRetry dials with exponential backoff between ptcfg.SSHRetryInitial
@@ -185,12 +213,16 @@ func (c *Client) Close() error {
 		c.tunnels = nil
 		c.mu.Unlock()
 
-		// Tunnels first: closing the transport underneath a live forward would
-		// leave its goroutines to discover the failure instead of being told.
+		// The transport first. A reverse forward's listener Close is a
+		// cancel-tcpip-forward round trip, and global replies come in order: on
+		// a guest that has stopped answering (the case a keepalive just
+		// detected) it would wait forever behind the unanswered request. With
+		// the transport gone it fails at once, and the tunnels' Close then only
+		// has local connections left to shut.
+		c.closeErr = c.conn.Close()
 		for _, t := range live {
 			_ = t.Close()
 		}
-		c.closeErr = c.conn.Close()
 	})
 	return c.closeErr
 }

@@ -147,6 +147,9 @@ func (r *run) heldTeardown(parent context.Context) {
 		inst.VMIP, inst.VMPID = "", 0
 		inst.Failure = failure
 		inst.Graceful = graceful
+		if inst.Conn != nil {
+			inst.Conn.Connected = false
+		}
 		return nil
 	})
 	if err != nil {

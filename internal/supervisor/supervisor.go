@@ -17,6 +17,7 @@ import (
 	"io"
 
 	"github.com/kenkeiter/plasticturtle/internal/config"
+	"github.com/kenkeiter/plasticturtle/internal/headless"
 	"github.com/kenkeiter/plasticturtle/internal/ports"
 	"github.com/kenkeiter/plasticturtle/internal/sshx"
 	"github.com/kenkeiter/plasticturtle/internal/state"
@@ -61,6 +62,10 @@ type Held struct {
 	// Start boots the clone InstanceName already names instead of cloning
 	// Config.Image. A failed start keeps the clone; a failed create deletes it.
 	Start bool `json:"start,omitempty"`
+
+	// ReversePorts are requested on the supervisor's ssh connection once the
+	// guest is ready, and again after every reconnect.
+	ReversePorts []headless.ReversePort `json:"reversePorts,omitempty"`
 }
 
 // ParseParams decodes Params from r, validating that every required field is

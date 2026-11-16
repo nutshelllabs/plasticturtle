@@ -32,6 +32,46 @@ type Config struct {
 	Memory  *int     `json:"memory,omitempty"` // MiB; absent = inherit
 	Network *Network `json:"network"`
 	Mounts  []Mount  `json:"mounts"`
+
+	// ReversePorts are guest-to-host forwards over the supervisor's ssh
+	// connection. Never nil once normalized.
+	ReversePorts []ReversePort `json:"reverse_ports"`
+}
+
+// ReversePort forwards guest 127.0.0.1:VMPort to host 127.0.0.1:HostPort.
+type ReversePort struct {
+	VMPort   int `json:"vm_port"`
+	HostPort int `json:"host_port"`
+}
+
+// MinReverseVMPort is the lowest guest port a reverse forward may use. sshd
+// binds a remote forward as the login user, and an unprivileged user cannot
+// listen below 1024.
+const MinReverseVMPort = 1024
+
+// ValidateReversePorts checks the reverse_ports rules: vm_port in
+// 1024–65535 and unique, host_port in 1–65535.
+func ValidateReversePorts(rps []ReversePort) error {
+	var errs []error
+	seen := map[int]int{}
+	for i, rp := range rps {
+		switch {
+		case rp.VMPort >= 1 && rp.VMPort < MinReverseVMPort:
+			errs = append(errs, fmt.Errorf("reverse_ports[%d].vm_port: %d is privileged; the guest's sshd binds a remote forward as the login user, which cannot listen below %d", i, rp.VMPort, MinReverseVMPort))
+		case rp.VMPort < 1 || rp.VMPort > 65535:
+			errs = append(errs, fmt.Errorf("reverse_ports[%d].vm_port: must be %d–65535, got %d", i, MinReverseVMPort, rp.VMPort))
+		default:
+			if first, dup := seen[rp.VMPort]; dup {
+				errs = append(errs, fmt.Errorf("reverse_ports[%d].vm_port: %d is already used by reverse_ports[%d]", i, rp.VMPort, first))
+			} else {
+				seen[rp.VMPort] = i
+			}
+		}
+		if rp.HostPort < 1 || rp.HostPort > 65535 {
+			errs = append(errs, fmt.Errorf("reverse_ports[%d].host_port: must be 1–65535, got %d", i, rp.HostPort))
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // Network is the required firewall block.
@@ -134,6 +174,9 @@ func (c *Config) validate(requireImage bool) error {
 			errs = append(errs, fmt.Errorf("mounts[%d].host_path: %s is not a directory", i, m.HostPath))
 		}
 	}
+	if err := ValidateReversePorts(c.ReversePorts); err != nil {
+		errs = append(errs, err)
+	}
 	return errors.Join(errs...)
 }
 
@@ -142,6 +185,9 @@ func (c *Config) normalize() {
 	c.Network = &Network{Policy: string(rn.Policy), Allow: rn.Allow}
 	if c.Mounts == nil {
 		c.Mounts = []Mount{}
+	}
+	if c.ReversePorts == nil {
+		c.ReversePorts = []ReversePort{}
 	}
 }
 
