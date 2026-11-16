@@ -24,6 +24,27 @@ func freePort(t *testing.T) int {
 
 func portOfListener(ln net.Listener) int { return ln.Addr().(*net.TCPAddr).Port }
 
+// reverseOnFreePort opens a reverse forward from a free guest port to
+// hostPort. Between freePort closing its probe and the test server binding
+// the port, a parallel test's listener can take it, which the server reports
+// as a refusal; a refusal here therefore picks another port.
+func reverseOnFreePort(t *testing.T, c *Client, hostPort int) (*Tunnel, int) {
+	t.Helper()
+	for range 20 {
+		vmPort := freePort(t)
+		tun, err := c.Reverse(vmPort, hostPort, nil)
+		if errors.Is(err, ErrReverseRefused) {
+			continue
+		}
+		if err != nil {
+			t.Fatalf("Reverse: %v", err)
+		}
+		return tun, vmPort
+	}
+	t.Fatal("Reverse: every free port picked was refused")
+	return nil, 0
+}
+
 // roundTrip writes msg through addr and reads it back from an echo service.
 func roundTrip(t *testing.T, addr, msg string) error {
 	t.Helper()
@@ -52,11 +73,7 @@ func TestReversePipesGuestLoopbackToHostLoopback(t *testing.T) {
 	echo := startEcho(t)
 	_, c := dialTestServer(t)
 
-	vmPort := freePort(t)
-	tun, err := c.Reverse(vmPort, portOfListener(echo), nil)
-	if err != nil {
-		t.Fatalf("Reverse: %v", err)
-	}
+	tun, vmPort := reverseOnFreePort(t, c, portOfListener(echo))
 	// Both ends are fixed to loopback: the guest listener's address is what
 	// the request asked for, and nothing else was asked.
 	if got, want := tun.Addr().String(), "127.0.0.1:"+strconv.Itoa(vmPort); got != want {
@@ -98,10 +115,8 @@ func TestReverseRefusedByGuest(t *testing.T) {
 func TestReverseHostDialFailureClosesOnlyThatConnection(t *testing.T) {
 	t.Parallel()
 	_, c := dialTestServer(t)
-	vmPort, hostPort := freePort(t), freePort(t)
-	if _, err := c.Reverse(vmPort, hostPort, nil); err != nil {
-		t.Fatalf("Reverse: %v", err)
-	}
+	hostPort := freePort(t)
+	_, vmPort := reverseOnFreePort(t, c, hostPort)
 	guest := "127.0.0.1:" + strconv.Itoa(vmPort)
 
 	// Nothing on the host port: the guest connection is closed, not hung.

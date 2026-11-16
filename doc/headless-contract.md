@@ -222,10 +222,11 @@ puts it in raw mode for the duration. No window-size changes are forwarded.
 As with ssh, the guest's sshd closes the channel only when the command has
 exited **and** nothing holds its stdout or stderr any more. A background
 process the command leaves behind keeps `exec` open until it closes them, so
-detach one with `</dev/null >/dev/null 2>&1 &`. `exec` sends no keepalives: a
-guest that freezes while a command runs is not noticed, and `exec` waits until
-the connection itself breaks. A caller that needs a bound applies its own
-timeout and kills `exec`.
+detach one with `</dev/null >/dev/null 2>&1 &`. `exec` sends no keepalives of
+its own: a guest that freezes while a command runs is noticed only when the
+host's TCP gives up on the connection, which then reports `transport_lost`
+(measured: 145 s after the freeze, with an idle command). A caller that needs
+a tighter bound applies its own timeout and kills `exec`.
 
 **Result object.** With `--result-fd N`, exactly one JSON line is written to
 descriptor `N`, then `N` is closed. It is one of
@@ -432,6 +433,8 @@ M-series Mac. See `spikes/elf-tart-engine/findings.md`.
 | `vm exec` of a trivial command, end to end (process start, dial, run) | 0.24–0.27 s |
 | `vm exec` 100 MiB, byte-exact (sha-256 equal) | host→guest 0.9 s, guest→host 0.46 s, round trip through `cat` 0.66 s |
 | `vm exec` concurrency | 8 concurrent 3 s execs on one VM: all exit 0, 3.5 s wall |
+| `vm exec` of an idle command (`sleep 600`) when the guest freezes (its Virtualization process stopped with `SIGSTOP`) | `transport_lost` 145 s after the freeze (1 run) |
+| `vm stop` of a guest frozen the same way | `graceful: false` in 20 s: no session on the supervisor's connection, a fresh dial timing out, then the power-off (1 run) |
 | `reverse_ports` recovery after the supervisor's `sshd-session` is killed in the guest | answered at the first `vm exec … curl` after the kill, 0.28 s later (limit tested: 15 s); `reconnects` 1 |
 | `reverse_ports` after `vm stop` + `vm start` | answered at the first `vm exec … curl` after `start` returned |
 
