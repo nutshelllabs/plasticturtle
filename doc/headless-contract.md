@@ -513,4 +513,17 @@ The script settles it by comparing `kern.bootsessionuuid`, which changes only
 on a reboot, and by checking that a process started before the sleep is still
 alive.
 
+**Sleep/wake, person-run 2026-11-16 14:44: RAN. In-guest state survives a host sleep: YES. reverse_ports recovered by itself: yes, 0.3 s.**
+
+- before sleep (2026-11-16 14:39:48): guest boot session 32CE0BF9-9D9F-48EC-93A5-BCF5E07E4CAA, kern.boottime 1794868750, kern.waketime 0, uptime [22:39  up 38 secs, 1 user, load averages: 86.05 22.73 8.35], process 777 alive yes, /tmp marker present; vm get {"state":"running","ready":true,"supervisor":{"connected":true,"reconnects":0,"last_disconnect":null}}; host 27.2.1, {"plasticturtle":"1fa0055","contract":1,"tart":"2.41.1"}
+- host sleep entries in pmset log since 2026-11-16 14:39:48: 2 (first: 2026-11-16 14:40:15 -0800 Sleep 	Entering Sleep state due to 'Software Sleep pid=625':TCPKeepAlive=active Using Batt (Charge:88%) 142 secs ; last wake: 2026-11-16 14:43:01 -0800 Kernel Client Acks 	Delays to Wake notifications: [RTBuddy(ANS2) driver is slow(msg: SetState to 2)(90 ms)] [AppleCS42L84Audio driver ); last host sleep lasted 139 s (kern.waketime - kern.sleeptime)
+- after wake (2026-11-16 14:43:06): vm get {"state":"running","ready":true,"supervisor":{"connected":true,"reconnects":0,"last_disconnect":null}}
+- reverse port answered again 0.3 s after Enter
+- same guest boot session: yes (32CE0BF9-9D9F-48EC-93A5-BCF5E07E4CAA); process 777 alive: yes; /tmp marker intact: yes
+- guest kern.boottime moved 139 s against a host sleep of 139 s; guest kern.waketime 0 -> 0; uptime now [22:43  up 2 mins, 1 user, load averages: 26.82 18.28 7.86]; guest clock minus host clock: 0 s
+- vm get after the checks: {"state":"running","ready":true,"supervisor":{"connected":true,"reconnects":0,"last_disconnect":null}}
+- vm stop: {"key":"headless-sleep-wake/39741","state":"stopped","graceful":true} in 1.3 s
+- vm start: state running in 35.0 s; reverse port answered 0.3 s after; vm get {"state":"running","ready":true,"supervisor":{"connected":true,"reconnects":0,"last_disconnect":null}}
+- vm deleted
+
 <!-- headless-sleep-wake.sh inserts its result above this line -->
