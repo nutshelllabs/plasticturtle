@@ -2,6 +2,11 @@ GO ?= go
 BIN := bin/plasticturtle
 SHIM := bin/plasticturtle-softnet-shim
 
+# Default prefix is user-writable on purpose: no sudo, and go (often from a user
+# profile) need not be on root's PATH. `make install PREFIX=/usr/local` also works.
+PREFIX ?= $(HOME)/.local
+BINDIR ?= $(PREFIX)/bin
+
 # Stamped into the binary so `plasticturtle --version` reports something traceable rather
 # than the literal string "dev".
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
@@ -35,6 +40,14 @@ $(BIN):
 .PHONY: $(SHIM)
 $(SHIM):
 	$(GO) build $(LDFLAGS) -o $(SHIM) ./cmd/plasticturtle-softnet-shim
+
+# Both binaries land in the same directory: `turtle setup` finds the shim next to
+# plasticturtle. The turtle alias is a relative link, so it survives a moved prefix.
+.PHONY: install
+install: build
+	install -d $(BINDIR)
+	install -m 0755 $(BIN) $(SHIM) $(BINDIR)/
+	ln -sf plasticturtle $(BINDIR)/turtle
 
 .PHONY: test
 test:

@@ -77,10 +77,11 @@ Or from source:
 ```sh
 git clone https://github.com/kenkeiter/plasticturtle
 cd plasticturtle
-make build # -> ./bin/plasticturtle and ./bin/plasticturtle-softnet-shim
-cp bin/plasticturtle bin/plasticturtle-softnet-shim /usr/local/bin/
-ln -s /usr/local/bin/plasticturtle /usr/local/bin/turtle   # optional short alias
+make install   # plasticturtle, plasticturtle-softnet-shim and a turtle alias
 ```
+
+`make install` puts them in `$PREFIX/bin`; `PREFIX` defaults to `~/.local`, so
+`~/.local/bin` must be on your `PATH` (or use `make install PREFIX=/usr/local`).
 
 `plasticturtle-softnet-shim` is only needed for the [network firewall](#network-firewall);
 keep it next to `plasticturtle` (`turtle setup` looks for it there). If you do not use
