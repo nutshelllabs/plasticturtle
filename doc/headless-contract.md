@@ -30,7 +30,10 @@ removed in one place only.
   different clone is deleted. A clone with no state directory under the
   running state root is never deleted.
 - **Reconciled on every call.** Each verb takes its key's lock and reconciles
-  the record with supervisor liveness before it acts.
+  the record with supervisor liveness before it acts. A `stopped` record
+  whose clone is missing from the invocation's tart home (`TART_HOME`) is
+  then removed, and the key answers `unknown_key`. If `tart list` fails the
+  record is kept and the verb answers `tart_failed`.
 - **Fail closed on the network.** `network` is required in the config. A
   `restricted` policy boots only behind the verified firewall shim
   (`plasticturtle setup`). Nothing in the headless path bypasses it.
@@ -46,6 +49,8 @@ removed in one place only.
   with no state directory here is left alone, running or not. A caller that
   sets `XDG_STATE_HOME` for its held VMs should still set `TART_HOME` as well,
   so each tart home is swept by the one state root that owns its clones.
+  A key must always be used with the same tart home: a reconcile under
+  another `TART_HOME` sees no clone and drops the record.
 
 ## Versioning
 
@@ -135,6 +140,10 @@ powered off. A VM in `creating` or `stopping` fails with `busy`.
 
 Stops the VM as `vm stop` does if it is running. Then it runs `tart delete`
 and removes the VM's state.
+
+Deleting a key whose clone is already gone answers `unknown_key`: reconcile
+dropped the record before delete could act. Treat `unknown_key` from delete
+as done.
 
 ```json
 {"key":"K","deleted":true}
@@ -389,6 +398,7 @@ an error is one line on stderr.
 | any | supervisor dies | `stopped` at the next reconcile |
 | `stopped` | `delete` | (none) |
 | `running` | `delete` | `stopping`, `stopped`, then (none) |
+| `stopped` | clone gone from tart | (none) |
 
 - **create** writes the record (`creating`) and spawns the supervisor. The
   supervisor clones, boots, waits for an address and for ssh, then waits until
@@ -409,6 +419,10 @@ an error is one line on stderr.
 - **A supervisor that dies** leaves a record that the next reconcile settles.
   The VM is force-stopped if it still runs, and the record says `stopped`.
 - **delete** stops the VM if needed, deletes the clone and removes the record.
+- **A stopped VM whose clone is gone** (deleted outside plasticturtle, or
+  looked for under another tart home) has its record removed by the next
+  reconcile. Its key answers `unknown_key`, `vm list` omits it, and `create`
+  can make it again.
 
 ## Measured limits
 

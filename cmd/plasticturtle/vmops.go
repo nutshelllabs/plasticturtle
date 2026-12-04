@@ -163,6 +163,13 @@ func (v *vmEnv) lock(id string) (*state.Lock, error) {
 // reconcile reads the key's record and settles it against supervisor liveness
 // (an unsupervised held VM is force-stopped and recorded stopped). The caller
 // holds the lock. A nil record means the key is unknown.
+//
+// A stopped record whose clone tart no longer has names no VM, so it is
+// dropped and the key answers unknown_key. Only the record goes: the caller
+// still holds the lock file, and RemoveProject must be the last thing done
+// under it (locked does that for an unknown key; create writes a new record).
+// This lives here rather than in GCProject because the interactive list GC
+// runs that across every project, and only a verb on this key may drop it.
 func (v *vmEnv) reconcile(ctx context.Context, id string) (*state.Instance, error) {
 	inst, err := v.store.ReadInstance(id)
 	if err != nil {
@@ -181,7 +188,22 @@ func (v *vmEnv) reconcile(ctx context.Context, id string) (*state.Instance, erro
 	if err != nil {
 		return nil, internalf("%v", err)
 	}
-	return inst, nil
+	if inst == nil || inst.State != state.StateStopped {
+		return inst, nil
+	}
+	vms, err := v.tart.List(ctx)
+	if err != nil {
+		return nil, headless.Errorf(headless.CodeTartFailed, "%v", err)
+	}
+	for _, vm := range vms {
+		if vm.Source == tart.SourceLocal && vm.Name == inst.VM() {
+			return inst, nil
+		}
+	}
+	if err := os.Remove(v.store.InstancePath(id)); err != nil {
+		return nil, internalf("drop record of missing clone %s: %v", inst.VM(), err)
+	}
+	return nil, nil
 }
 
 // locked runs fn under the key's lock on its reconciled record. An unknown key

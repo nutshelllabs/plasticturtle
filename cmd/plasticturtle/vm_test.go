@@ -519,3 +519,72 @@ func TestHeldVMsSurviveInteractiveList(t *testing.T) {
 		t.Errorf("get = %v", g)
 	}
 }
+
+// A stopped record whose clone vanished behind plasticturtle's back names no
+// vm: every verb on the key answers unknown_key and the key can be created anew.
+func TestVMStoppedRecordWithoutCloneIsUnknown(t *testing.T) {
+	w := newVMWorld(t)
+	ctx := context.Background()
+	w.wantOK(openCfg, "create", "--key", "gone", "--config", "-")
+	w.wantOK("", "stop", "--key", "gone")
+	w.wantOK(openCfg, "create", "--key", "kept", "--config", "-")
+	w.wantOK("", "stop", "--key", "kept")
+	if err := w.fake.Delete(ctx, w.record("gone").VM()); err != nil {
+		t.Fatal(err)
+	}
+
+	// A tart failure is not evidence the clone is gone.
+	w.fake.FailNext("List", errors.New("tart exploded"))
+	w.wantCode(headless.CodeTartFailed, "", "get", "--key", "gone")
+	if w.record("gone") == nil {
+		t.Fatal("record dropped on a tart list failure")
+	}
+
+	for _, verb := range []string{"get", "start", "delete"} {
+		w.wantCode(headless.CodeUnknownKey, "", verb, "--key", "gone")
+	}
+	if _, err := os.Stat(w.e.Store.ProjectDir(state.HeldProjectID("gone"))); !os.IsNotExist(err) {
+		t.Errorf("state dir of the dropped key: %v", err)
+	}
+	raw, code := w.vmRaw("", "list", "--json")
+	var rows []vmView
+	if err := json.Unmarshal([]byte(raw), &rows); code != 0 || err != nil {
+		t.Fatalf("list: exit %d, %v\n%s", code, err, raw)
+	}
+	if len(rows) != 1 || rows[0].Key != "kept" || rows[0].State != "stopped" {
+		t.Errorf("list = %+v, want only the stopped vm whose clone exists", rows)
+	}
+
+	// Dropped again by create's own reconcile, then created afresh.
+	w.wantOK("", "stop", "--key", "kept")
+	if err := w.fake.Delete(ctx, w.record("kept").VM()); err != nil {
+		t.Fatal(err)
+	}
+	if c := w.wantOK(openCfg, "create", "--key", "kept", "--config", "-"); c["state"] != "running" {
+		t.Errorf("create over a dropped record = %v", c)
+	}
+	w.wantOK(openCfg, "create", "--key", "gone", "--config", "-")
+}
+
+// A record mid-create has no clone yet; it is the booting supervisor's, not
+// a vanished vm.
+func TestVMCreatingRecordWithoutCloneIsKept(t *testing.T) {
+	w := newVMWorld(t)
+	pid, start, err := state.Self()
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := state.HeldProjectID("booting")
+	if err := w.e.Store.WriteInstance(id, &state.Instance{
+		InstanceName: "pth-" + id + "-00000000", Lifecycle: state.LifecycleHeld, Key: "booting",
+		State: state.StateCreating, SupervisorPID: pid, SupervisorStart: start, CreatedAt: time.Now(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if g := w.wantOK("", "get", "--key", "booting"); g["state"] != "creating" {
+		t.Errorf("get = %v", g)
+	}
+	if w.record("booting") == nil {
+		t.Error("creating record dropped")
+	}
+}
