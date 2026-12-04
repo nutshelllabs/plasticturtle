@@ -48,13 +48,18 @@ var (
 
 // Filter applies a domain policy to a guest's frames by DNS-pinning. It is safe
 // for concurrent use: the two relay directions call EgressFromGuest and
-// IngressToGuest from separate goroutines, and both touch the pin table.
+// IngressToGuest from separate goroutines, and both touch the pin and flow
+// tables.
 type Filter struct {
 	matcher *Matcher
 	now     func() time.Time
 
 	mu   sync.Mutex
 	pins *PinTable
+	// flows is the set of TCP connections the guest opened to a pinned
+	// address. A recorded flow keeps passing after its pin expires, so a
+	// long-lived connection is not cut off by a short DNS TTL.
+	flows *FlowTable
 	// infra is the set of host-side infrastructure addresses learned from DHCP
 	// replies (router, DNS server, DHCP server identifier). The host runs pt's
 	// SSH control channel and port forwards from these addresses, so traffic
@@ -91,6 +96,7 @@ func New(cfg Config) *Filter {
 		matcher: NewMatcher(cfg.Allow),
 		now:     now,
 		pins:    NewPinTable(),
+		flows:   NewFlowTable(),
 		infra:   make(map[netip.Addr]struct{}),
 		onDeny:  cfg.OnDeny,
 	}
@@ -114,6 +120,10 @@ func New(cfg Config) *Filter {
 //     the guest's half of pt's own SSH control channel and port forwards. A
 //     bare SYN toward the host is still dropped: being reachable FROM the host
 //     does not grant the guest access TO host services.
+//   - A TCP frame on an established flow (see FlowTable) passes whether or not
+//     its destination is still pinned. A bare SYN never matches a flow: a new
+//     connection always needs a live pin, and passing that check is what
+//     records the flow.
 //   - Any other IPv4 frame is passed only if its destination is pinned.
 func (f *Filter) EgressFromGuest(frame []byte) Verdict {
 	switch etherType(frame) {
@@ -142,9 +152,15 @@ func (f *Filter) EgressFromGuest(frame []byte) Verdict {
 			return f.deny("blocked DHCP-port egress to non-infrastructure %s", v.dst)
 		}
 	}
+	now := f.now()
+	k, flags, isTCP := tcpFlowKey(v, true)
 	f.mu.Lock()
 	_, toInfra := f.infra[v.dst.Unmap()]
-	allowed := toInfra || f.pins.Allowed(v.dst, f.now())
+	established := !toInfra && isTCP && f.matchFlowLocked(k, flags, now)
+	allowed := toInfra || established || f.pins.Allowed(v.dst, now)
+	if allowed && !toInfra && isTCP && flags&(tcpFlagSYN|tcpFlagACK) == tcpFlagSYN {
+		f.flows.Open(k, now)
+	}
 	f.mu.Unlock()
 	if toInfra && !v.tcpACK() {
 		return f.deny("blocked guest-initiated egress to host %s", v.dst)
@@ -171,6 +187,8 @@ func (f *Filter) EgressFromGuest(frame []byte) Verdict {
 //     through to the pin check, so a foreign resolver's answers pin nothing.
 //   - Anything from an infra address passes: it is the host side of pt's SSH
 //     control channel and port forwards.
+//   - A TCP frame on an established flow the guest opened passes whether or
+//     not its source is still pinned.
 //   - Any other IPv4 frame passes only if its source is already pinned (it is
 //     return traffic for a connection egress permitted).
 func (f *Filter) IngressToGuest(frame []byte) Verdict {
@@ -195,14 +213,51 @@ func (f *Filter) IngressToGuest(frame []byte) Verdict {
 			return f.handleDNSResponse(v)
 		}
 	}
+	now := f.now()
+	k, flags, isTCP := tcpFlowKey(v, false)
 	f.mu.Lock()
 	_, fromInfra := f.infra[v.src.Unmap()]
-	allowed := fromInfra || f.pins.Allowed(v.src, f.now())
+	allowed := fromInfra ||
+		(isTCP && f.matchFlowLocked(k, flags, now)) ||
+		f.pins.Allowed(v.src, now)
 	f.mu.Unlock()
 	if allowed {
 		return pass
 	}
 	return f.deny("dropped ingress from unpinned %s", v.src)
+}
+
+// tcpFlowKey returns the guest-first flow key and flag byte of a TCP frame, or
+// ok=false if the frame is not TCP or is truncated. egress orients the frame as
+// guest->remote; otherwise it is remote->guest.
+func tcpFlowKey(v ipv4View, egress bool) (k flowKey, flags uint8, ok bool) {
+	flags, ok = v.tcpFlags()
+	if !ok {
+		return flowKey{}, 0, false
+	}
+	sp, dp, _ := v.l4Ports() // the flags check already bounds the ports
+	if egress {
+		return flowKey{guest: v.src.Unmap(), remote: v.dst.Unmap(), guestPort: sp, remotePort: dp}, flags, true
+	}
+	return flowKey{guest: v.dst.Unmap(), remote: v.src.Unmap(), guestPort: dp, remotePort: sp}, flags, true
+}
+
+// matchFlowLocked reports whether a TCP frame with these flags belongs to the
+// live recorded flow k, refreshing it if so. A bare SYN never matches, so a
+// reused port toward an address whose pin has lapsed cannot ride an old
+// record. FIN marks the flow closing; RST passes and removes it. f.mu must be
+// held.
+func (f *Filter) matchFlowLocked(k flowKey, flags uint8, now time.Time) bool {
+	if flags&(tcpFlagSYN|tcpFlagACK) == tcpFlagSYN {
+		return false
+	}
+	if !f.flows.Touch(k, now, flags&tcpFlagFIN != 0) {
+		return false
+	}
+	if flags&tcpFlagRST != 0 {
+		f.flows.Remove(k)
+	}
+	return true
 }
 
 // maxInfra bounds the infra set. A well-behaved DHCP server names a handful of

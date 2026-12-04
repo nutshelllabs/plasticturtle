@@ -116,15 +116,30 @@ func (v ipv4View) udpPayload() ([]byte, bool) {
 	return v.frame[start:end], true
 }
 
+// TCP header flag bits, as found in byte 13 of the header.
+const (
+	tcpFlagFIN = 0x01
+	tcpFlagSYN = 0x02
+	tcpFlagRST = 0x04
+	tcpFlagACK = 0x10
+)
+
+// tcpFlags returns the TCP flag byte, or ok=false if the frame is not TCP or
+// its header is truncated before the flags.
+func (v ipv4View) tcpFlags() (flags uint8, ok bool) {
+	if v.proto != protoTCP || len(v.frame) < v.l4+14 {
+		return 0, false
+	}
+	return v.frame[v.l4+13], true
+}
+
 // tcpACK reports whether the frame is TCP with the ACK flag set. Segments of an
 // established connection (including RST+ACK and FIN+ACK) all carry ACK; a bare
 // SYN does not, which is what lets the filter distinguish reply traffic from a
 // connection the guest is initiating.
 func (v ipv4View) tcpACK() bool {
-	if v.proto != protoTCP || len(v.frame) < v.l4+14 {
-		return false
-	}
-	return v.frame[v.l4+13]&0x10 != 0
+	flags, ok := v.tcpFlags()
+	return ok && flags&tcpFlagACK != 0
 }
 
 // isLimitedBroadcast reports whether ip is 255.255.255.255, the destination of

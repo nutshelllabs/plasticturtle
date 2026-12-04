@@ -321,3 +321,101 @@ func TestParseDHCPReplyInfra(t *testing.T) {
 		t.Fatal("bad magic cookie must not yield infra addrs")
 	}
 }
+
+// pinServer feeds f an allowed DNS answer pinning ip for ttl seconds.
+func pinServer(t *testing.T, f *Filter, ip netip.Addr, ttl uint32) {
+	t.Helper()
+	resp := udpFrame(gwMAC, guestMAC, gwIP, guestIP, dnsPort, 34000,
+		dnsResponseA(t, 1, "github.com", []arec{{ip: ip, ttl: ttl}}))
+	if v := f.IngressToGuest(resp); v.Action != Pass {
+		t.Fatalf("allowed DNS response = %v, want Pass", v.Action)
+	}
+}
+
+// flowFrames builds frames on the guest:40000 <-> server:443 tuple.
+type flowFrames struct{ server netip.Addr }
+
+func (ff flowFrames) out(flags uint8) []byte {
+	return tcpFlagsFrame(guestMAC, gwMAC, guestIP, ff.server, 40000, 443, flags)
+}
+
+func (ff flowFrames) in(flags uint8) []byte {
+	return tcpFlagsFrame(gwMAC, guestMAC, ff.server, guestIP, 443, 40000, flags)
+}
+
+func wantAction(t *testing.T, what string, got Verdict, want Action) {
+	t.Helper()
+	if got.Action != want {
+		t.Fatalf("%s = %v, want %v", what, got.Action, want)
+	}
+}
+
+func TestFilterEstablishedFlowOutlivesPin(t *testing.T) {
+	f, now, _ := newTestFilter(t, "github.com")
+	learnInfra(t, f)
+	server := netip.MustParseAddr("140.82.113.4")
+	pinServer(t, f, server, 30)
+	ff := flowFrames{server}
+
+	wantAction(t, "SYN while pinned", f.EgressFromGuest(ff.out(tcpFlagSYN)), Pass)
+	*now = now.Add(time.Hour) // far past the 30 s pin
+	if f.pinned(server) {
+		t.Fatal("pin should have expired")
+	}
+	wantAction(t, "egress ACK after pin expiry", f.EgressFromGuest(ff.out(tcpFlagACK)), Pass)
+	wantAction(t, "ingress ACK after pin expiry", f.IngressToGuest(ff.in(tcpFlagACK)), Pass)
+
+	// A new connection to the same address still needs a live pin.
+	syn := tcpFlagsFrame(guestMAC, gwMAC, guestIP, server, 40001, 443, tcpFlagSYN)
+	wantAction(t, "fresh SYN after pin expiry", f.EgressFromGuest(syn), Drop)
+	// So does a re-used port: a bare SYN never rides a recorded flow.
+	wantAction(t, "SYN on recorded tuple after pin expiry", f.EgressFromGuest(ff.out(tcpFlagSYN)), Drop)
+}
+
+func TestFilterFlowEndsAfterPinExpiry(t *testing.T) {
+	cases := []struct {
+		name string
+		end  func(t *testing.T, f *Filter, now *time.Time, ff flowFrames)
+	}{
+		{"RST from guest", func(_ *testing.T, f *Filter, _ *time.Time, ff flowFrames) {
+			f.EgressFromGuest(ff.out(tcpFlagRST | tcpFlagACK))
+		}},
+		{"RST from remote", func(_ *testing.T, f *Filter, _ *time.Time, ff flowFrames) {
+			f.IngressToGuest(ff.in(tcpFlagRST))
+		}},
+		{"FIN then linger", func(t *testing.T, f *Filter, now *time.Time, ff flowFrames) {
+			wantAction(t, "FIN", f.IngressToGuest(ff.in(tcpFlagFIN|tcpFlagACK)), Pass)
+			*now = now.Add(flowCloseLinger - time.Second)
+			wantAction(t, "half-closed flow within the linger", f.EgressFromGuest(ff.out(tcpFlagACK)), Pass)
+			*now = now.Add(flowCloseLinger)
+		}},
+		{"idle timeout", func(_ *testing.T, _ *Filter, now *time.Time, _ flowFrames) {
+			*now = now.Add(flowIdle)
+		}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			f, now, _ := newTestFilter(t, "github.com")
+			learnInfra(t, f)
+			server := netip.MustParseAddr("140.82.113.4")
+			pinServer(t, f, server, 30)
+			ff := flowFrames{server}
+			wantAction(t, "SYN while pinned", f.EgressFromGuest(ff.out(tcpFlagSYN)), Pass)
+			*now = now.Add(time.Minute)
+			c.end(t, f, now, ff)
+			wantAction(t, "egress after flow end", f.EgressFromGuest(ff.out(tcpFlagACK)), Drop)
+			wantAction(t, "ingress after flow end", f.IngressToGuest(ff.in(tcpFlagACK)), Drop)
+		})
+	}
+}
+
+func TestFilterSYNToUnpinnedRecordsNoFlow(t *testing.T) {
+	f, _, _ := newTestFilter(t, "github.com")
+	learnInfra(t, f)
+	ff := flowFrames{netip.MustParseAddr("203.0.113.9")}
+	wantAction(t, "SYN to unpinned", f.EgressFromGuest(ff.out(tcpFlagSYN)), Drop)
+	wantAction(t, "ACK on that tuple", f.EgressFromGuest(ff.out(tcpFlagACK)), Drop)
+	if n := f.flows.Len(); n != 0 {
+		t.Fatalf("flows recorded = %d, want 0", n)
+	}
+}

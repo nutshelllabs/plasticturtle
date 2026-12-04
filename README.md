@@ -583,6 +583,10 @@ raw vmnet clients a hardcoded `192.168.2.0/24`, a range plenty of LANs are on.
 - **Covers all TCP (and UDP) to allowed domains**, not just HTTP — because it
   gates on the destination IP, not on parsing application traffic. There is no
   proxy to configure and no TLS interception.
+- **Established TCP connections survive DNS-pin expiry.** A connection the
+  guest opened while its destination was pinned keeps working after the pin
+  lapses, until it closes or sits idle for 4 h. A new connection still needs a
+  live pin, so the allowlist check for new connections is unchanged.
 - **IPv6 and QUIC to arbitrary hosts are blocked**; clients fall back to IPv4/TCP
   for allowed domains.
 - **Shared CDN IPs are coarse.** An allowed and a disallowed domain served from

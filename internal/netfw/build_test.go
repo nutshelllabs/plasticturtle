@@ -72,8 +72,13 @@ func tcpFrame(smac, dmac [6]byte, sip, dip netip.Addr, sport, dport uint16) []by
 // tcpAckFrame is like tcpFrame but with the ACK flag set — reply traffic of an
 // established connection rather than a new one.
 func tcpAckFrame(smac, dmac [6]byte, sip, dip netip.Addr, sport, dport uint16) []byte {
+	return tcpFlagsFrame(smac, dmac, sip, dip, sport, dport, tcpFlagACK)
+}
+
+// tcpFlagsFrame is a TCP segment carrying exactly the given flag byte.
+func tcpFlagsFrame(smac, dmac [6]byte, sip, dip netip.Addr, sport, dport uint16, flags uint8) []byte {
 	tcp := tcpSYN(sport, dport)
-	tcp[13] = 0x10 // ACK
+	tcp[13] = flags
 	return ethIPv4(smac, dmac, ipv4Hdr(protoTCP, sip, dip, tcp))
 }
 
