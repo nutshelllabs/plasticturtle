@@ -812,7 +812,7 @@ rm -rf ~/.local/state/plasticturtle/instances/<project-id>
 | `mount "x": host path ... does not exist` | a `host_path` is missing. `turtle allow` warns about this; `turtle shell` refuses |
 | `the VM did not become ready within 2m0s` | image still pulling, or the guest never got a DHCP lease. Check the log; pre-`tart pull` the image |
 | `VM terminated unexpectedly; see .../supervisor.log` | the `tart run` child exited under a live session |
-| a stray `pt-*` VM in `tart list` | run `turtle list`; the orphan sweep deletes `pt-*` VMs no record claims |
+| a stray `pt-*` VM in `tart list` | run `turtle list`; the orphan sweep deletes a `pt-*` VM its project's record no longer names. One with no state directory at all may belong to another state root, so it is left alone: `tart delete` it yourself if it is yours |
 | backspace does not erase, arrow keys print escapes | the guest could not be taught your `TERM` and fell back. Check `infocmp "$TERM"` inside the guest; a guest image without `tic` cannot be taught one. `TERM=xterm-256color turtle shell` sidesteps it |
 | `DISK*` shows ~30G for a VM that just booted | expected. See [`turtle list`](#turtle-list) |
 

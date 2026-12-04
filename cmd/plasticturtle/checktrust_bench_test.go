@@ -8,6 +8,7 @@ import (
 
 	"github.com/kenkeiter/plasticturtle/internal/config"
 	"github.com/kenkeiter/plasticturtle/internal/ptcfg"
+	"github.com/kenkeiter/plasticturtle/internal/tart"
 	"github.com/kenkeiter/plasticturtle/internal/zshplugin"
 )
 
@@ -30,6 +31,7 @@ func BenchmarkCheckTrust(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
+	e.Tart = tart.NewFake()
 
 	project, err := filepath.EvalSymlinks(b.TempDir())
 	if err != nil {

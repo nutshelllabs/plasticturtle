@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/kenkeiter/plasticturtle/internal/config"
+	"github.com/kenkeiter/plasticturtle/internal/tart"
 	"github.com/kenkeiter/plasticturtle/internal/zshplugin"
 )
 
@@ -21,7 +22,8 @@ ports:
 `
 
 // testEnv points pt at a temp state root, so no test touches the developer's
-// real trust database or instance records.
+// real trust database or instance records, and at a fake tart, so no test
+// touches the host's real VMs (see TestMain).
 func testEnv(t *testing.T) *env {
 	t.Helper()
 	root := t.TempDir()
@@ -35,6 +37,7 @@ func testEnv(t *testing.T) *env {
 	if err != nil {
 		t.Fatalf("openEnv: %v", err)
 	}
+	e.Tart = tart.NewFake()
 	return e
 }
 
@@ -53,19 +56,9 @@ func newProject(t *testing.T, body string) string {
 }
 
 func TestCheckTrustExitCodes(t *testing.T) {
-	// checkTrust reads the state root through state.DefaultRoot, so the env var
-	// is what redirects it.
-	root := t.TempDir()
-	t.Setenv("XDG_STATE_HOME", root)
-
-	prev := stateRootOverride
-	stateRootOverride = filepath.Join(root, "plasticturtle")
-	t.Cleanup(func() { stateRootOverride = prev })
-
-	e, err := openEnv()
-	if err != nil {
-		t.Fatal(err)
-	}
+	// checkTrust reads the state root through state.DefaultRoot, so testEnv's
+	// XDG_STATE_HOME is what redirects it.
+	e := testEnv(t)
 
 	project := newProject(t, sampleConfig)
 
@@ -100,16 +93,7 @@ func TestCheckTrustExitCodes(t *testing.T) {
 }
 
 func TestCheckTrustFromSubdirectory(t *testing.T) {
-	root := t.TempDir()
-	t.Setenv("XDG_STATE_HOME", root)
-	prev := stateRootOverride
-	stateRootOverride = filepath.Join(root, "plasticturtle")
-	t.Cleanup(func() { stateRootOverride = prev })
-
-	e, err := openEnv()
-	if err != nil {
-		t.Fatal(err)
-	}
+	e := testEnv(t)
 	project := newProject(t, sampleConfig)
 	var out bytes.Buffer
 	if err := runAllow(e, project, strings.NewReader("y\n"), &out); err != nil {

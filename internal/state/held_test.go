@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"reflect"
+	"sort"
 	"testing"
 	"time"
 
@@ -103,17 +104,25 @@ func TestGCSweepsUnclaimedHeldClone(t *testing.T) {
 	if err := s.WriteInstance(id, inst); err != nil {
 		t.Fatal(err)
 	}
-	orphan, err := NewHeldInstanceName(HeldProjectID("owner/gone"))
+	// A leftover clone of the same key is this root's and is swept; a clone
+	// of a key with no state dir here may be another root's and is kept.
+	stale, err := NewHeldInstanceName(id)
 	if err != nil {
 		t.Fatal(err)
 	}
-	tc := newFakeTart(localVM(inst.InstanceName), localVM(orphan), localVM("pth-not-ours"))
+	foreign, err := NewHeldInstanceName(HeldProjectID("owner/gone"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tc := newFakeTart(localVM(inst.InstanceName), localVM(stale), localVM(foreign), localVM("pth-not-ours"))
 
 	if err := s.GC(context.Background(), tc); err != nil {
 		t.Fatalf("GC: %v", err)
 	}
-	if got := tc.names(); !reflect.DeepEqual(got, []string{inst.InstanceName, "pth-not-ours"}) {
-		t.Errorf("vms after GC = %v, want the orphan swept and the rest kept", got)
+	want := []string{inst.InstanceName, foreign, "pth-not-ours"}
+	sort.Strings(want)
+	if got := tc.names(); !reflect.DeepEqual(got, want) {
+		t.Errorf("vms after GC = %v, want the stale clone swept and the rest kept", got)
 	}
 	if _, err := os.Stat(s.ProjectDir(id)); err != nil {
 		t.Errorf("held state dir removed: %v", err)

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"reflect"
 	"sort"
 	"sync"
 	"testing"
@@ -278,15 +279,17 @@ func TestGCNeverTouchesForeignVMs(t *testing.T) {
 	}
 }
 
-func TestGCDeletesOrphanedVM(t *testing.T) {
+func TestGCSweepsOnlyClonesThisRootOwns(t *testing.T) {
 	s := newTestStore(t)
-	orphan, err := NewInstanceName(ProjectID("/Users/alice/vanished"))
+	// No project directory under this state root: another root sharing the
+	// tart home may own it, so it must survive.
+	foreign, err := NewInstanceName(ProjectID("/Users/alice/vanished"))
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	// A second project that exists but whose record names a *different* VM:
-	// the old clone is just as orphaned as one with no state dir at all.
+	// A project that exists but whose record names a *different* VM: the old
+	// clone is a leftover of this root's own project, and is swept.
 	id, inst := liveInstance(t, "/Users/alice/live")
 	if err := s.WriteInstance(id, inst); err != nil {
 		t.Fatal(err)
@@ -296,16 +299,37 @@ func TestGCDeletesOrphanedVM(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	tc := newFakeTart(localVM(orphan), localVM(stale), localVM(inst.InstanceName), localVM("my-dev-box"))
+	tc := newFakeTart(localVM(foreign), localVM(stale), localVM(inst.InstanceName), localVM("my-dev-box"))
 	if err := s.GC(context.Background(), tc); err != nil {
 		t.Fatalf("GC: %v", err)
 	}
 
 	got := tc.names()
-	want := []string{"my-dev-box", inst.InstanceName}
+	want := []string{"my-dev-box", foreign, inst.InstanceName}
 	sort.Strings(want)
-	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
+	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("VMs after GC = %v, want %v", got, want)
+	}
+}
+
+// An empty state root — a test's temp dir, a second caller's XDG_STATE_HOME —
+// pointed at a tart home full of real clones must delete none of them.
+func TestGCWithEmptyRootDeletesNothing(t *testing.T) {
+	s := newTestStore(t)
+	pt, err := NewInstanceName(ProjectID("/Users/alice/elsewhere"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pth, err := NewHeldInstanceName(HeldProjectID("other/owner"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tc := newFakeTart(localVM(pt), localVM(pth))
+	if err := s.GC(context.Background(), tc); err != nil {
+		t.Fatalf("GC: %v", err)
+	}
+	if len(tc.deleted) != 0 || len(tc.stopped) != 0 {
+		t.Fatalf("GC touched another root's clones: stopped=%v deleted=%v", tc.stopped, tc.deleted)
 	}
 }
 

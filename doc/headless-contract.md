@@ -26,7 +26,9 @@ removed in one place only.
   `plasticturtle ports --global` never show held VMs, and their garbage
   collection never deletes a held clone. A held record whose supervisor has
   died is force-stopped if it is still running and recorded `stopped`. It is
-  not removed. An orphaned `pth-…` clone (no record claims it) is deleted.
+  not removed. A leftover `pth-…` clone of a key whose record now names a
+  different clone is deleted. A clone with no state directory under the
+  running state root is never deleted.
 - **Reconciled on every call.** Each verb takes its key's lock and reconciles
   the record with supervisor liveness before it acts.
 - **Fail closed on the network.** `network` is required in the config. A
@@ -35,16 +37,15 @@ removed in one place only.
 - **Environment.** The supervisor and `tart` inherit the CLI's environment, so
   a caller may set `TART_HOME` or `TART_NO_AUTO_PRUNE` for the VMs it creates.
   `PT_SSH_USER` and `PT_SSH_PASSWORD` set the guest login (default
-  `admin`/`admin`). `XDG_STATE_HOME` moves the state root, but only together
-  with `TART_HOME` (next bullet).
+  `admin`/`admin`). `XDG_STATE_HOME` moves the state root; set `TART_HOME`
+  with it (next bullet).
 - **One state root per tart home.** Clone ownership is decided per state
-  root: the orphan sweep deletes any `pt-…` or `pth-…` clone that has no
-  record under the state root of the plasticturtle invocation running it.
-  Every invocation that shares a tart home must therefore share one state
-  root. A caller that sets `XDG_STATE_HOME` for its held VMs must set
-  `TART_HOME` as well. Otherwise an interactive `plasticturtle list` under
-  another state root finds no record for those `pth-…` clones and deletes
-  them, running or not.
+  root: the orphan sweep deletes only a `pt-…` or `pth-…` clone whose project
+  directory exists under the running state root and whose record does not
+  name it. A different state root cannot delete another root's clones: a clone
+  with no state directory here is left alone, running or not. A caller that
+  sets `XDG_STATE_HOME` for its held VMs should still set `TART_HOME` as well,
+  so each tart home is swept by the one state root that owns its clones.
 
 ## Versioning
 

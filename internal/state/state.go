@@ -756,7 +756,11 @@ func (s *Store) ListProjectIDs() ([]string, error) {
 //   - session records whose process is gone;
 //   - projects whose supervisor is dead but whose state is not dead — the VM
 //     is force-stopped and deleted, then the state directory is removed;
-//   - VMs named like ours with no corresponding state directory.
+//   - VMs named like ours whose project directory exists under this state root
+//     but whose record does not name them (a leftover clone of that project).
+//
+// A clone with no project directory here is never deleted: it may belong to
+// another state root sharing the same tart home, and this root cannot tell.
 //
 // A held instance is the exception to the second rule: its record and clone
 // are kept, and a still-running VM is only force-stopped (see settleHeld).
@@ -888,13 +892,20 @@ func (s *Store) supervisorReclaimable(inst *Instance) bool {
 	return true
 }
 
-// gcOrphanVMs deletes VMs that carry our name shape but that no state
-// directory claims.
+// gcOrphanVMs deletes VMs that carry our name shape, whose project directory
+// exists under this state root, and that the project's record does not claim.
 //
 // Correctness rests on one ordering fact: pt writes the instance record before
 // anything creates the VM. So if a VM is visible in tart's list, its record —
 // if it was ever going to have one — is already on disk, and an absent record
-// means abandoned rather than not-yet-created.
+// means abandoned rather than not-yet-created. The same fact makes the project
+// directory the provenance marker: a clone whose directory is absent here was
+// never made through this state root (another root on the same tart home — a
+// test, a second caller with its own XDG_STATE_HOME — may own it), so it is
+// left alone. Such a clone, or one whose directory was removed out of band, is
+// disk litter this sweep never reclaims; the per-project pass in GC removes a
+// record-less directory before the sweep runs, so what is left to sweep is in
+// practice a clone whose project's record names a different VM.
 func (s *Store) gcOrphanVMs(ctx context.Context, tc tart.Client) error {
 	if tc == nil {
 		return nil
@@ -933,15 +944,18 @@ func (s *Store) gcOrphanVMs(ctx context.Context, tc tart.Client) error {
 	return errors.Join(errs...)
 }
 
-// vmIsClaimed reports whether some project's instance record names this VM.
-// Every uncertainty — a busy project, an unreadable record — answers "yes":
-// the cost of not deleting an orphan is disk space, the cost of deleting a
-// live VM is the user's session.
+// vmIsClaimed reports whether this VM may be someone's, and so must not be
+// deleted. Only a clone whose project directory exists under this state root
+// and whose record is absent or names a different VM answers "no".
+// Every uncertainty — no project directory here, a busy project, an
+// unreadable record — answers "yes": the cost of not deleting an orphan is
+// disk space, the cost of deleting a live VM is somebody's session.
 func (s *Store) vmIsClaimed(vmName string) (bool, error) {
 	projectID := projectIDFromInstanceName(vmName)
 	if _, err := os.Stat(s.ProjectDir(projectID)); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return false, nil
+			// Not made through this state root, so not ours to judge.
+			return true, nil
 		}
 		return true, fmt.Errorf("state: stat project dir: %w", err)
 	}
