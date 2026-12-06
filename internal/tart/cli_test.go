@@ -166,7 +166,7 @@ func TestRunArgv(t *testing.T) {
 		{
 			name: "no shares",
 			opts: RunOpts{NoGraphics: true},
-			want: "tart run --no-graphics pt-1",
+			want: "tart run --no-graphics --no-clipboard pt-1",
 		},
 		{
 			name: "rw and ro shares",
@@ -174,17 +174,17 @@ func TestRunArgv(t *testing.T) {
 				{Name: "project", HostPath: "/Users/x/src/app"},
 				{Name: "cache", HostPath: "/Users/x/.cache", ReadOnly: true},
 			}},
-			want: "tart run --no-graphics --dir=project:/Users/x/src/app --dir=cache:/Users/x/.cache:ro pt-1",
+			want: "tart run --no-graphics --no-clipboard --dir=project:/Users/x/src/app --dir=cache:/Users/x/.cache:ro pt-1",
 		},
 		{
 			name: "unnamed share omits the name prefix",
 			opts: RunOpts{NoGraphics: true, Dirs: []DirShare{{HostPath: "/Users/x/src/app", ReadOnly: true}}},
-			want: "tart run --no-graphics --dir=/Users/x/src/app:ro pt-1",
+			want: "tart run --no-graphics --no-clipboard --dir=/Users/x/src/app:ro pt-1",
 		},
 		{
 			name: "graphics left on when the caller says so",
 			opts: RunOpts{},
-			want: "tart run pt-1",
+			want: "tart run --no-clipboard pt-1",
 		},
 	}
 
@@ -210,7 +210,7 @@ func TestRunArgv(t *testing.T) {
 func TestRunStartFailurePropagates(t *testing.T) {
 	c, r := newCLI(t)
 	boom := errors.New("fork/exec: resource temporarily unavailable")
-	r.Script("tart run --no-graphics pt-1", nil, boom)
+	r.Script("tart run --no-graphics --no-clipboard pt-1", nil, boom)
 	if _, err := c.Run(context.Background(), "pt-1", RunOpts{NoGraphics: true}); !errors.Is(err, boom) {
 		t.Fatalf("err = %v, want %v", err, boom)
 	}

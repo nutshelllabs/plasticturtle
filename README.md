@@ -506,6 +506,9 @@ What you get:
 - No persistence. Every session group starts from a fresh clone of the image;
   writes inside the guest that are not under a shared directory are discarded
   at teardown.
+- No clipboard sharing. Host<->guest clipboard sharing is disabled, so copy/paste
+  between the host and a guest does not work — by design, since it would hand
+  your host clipboard, secrets included, to whatever runs in the guest.
 
 What you do not get:
 

@@ -59,6 +59,10 @@ func (c *cli) Run(ctx context.Context, name string, opts RunOpts) (sys.Process, 
 	if opts.NoGraphics {
 		args = append(args, "--no-graphics")
 	}
+	// Always off: with sharing on, every host copy (password-manager secrets
+	// included) lands on every running guest's pasteboard, and the guest agent
+	// echoes it back to the host stripped of its concealed marker.
+	args = append(args, "--no-clipboard")
 	if opts.Softnet {
 		args = append(args, "--net-softnet")
 	}
