@@ -337,3 +337,20 @@ func (f *Fake) List(ctx context.Context) ([]VM, error) {
 	}
 	return out, nil
 }
+
+func (f *Fake) Get(ctx context.Context, name string) (VM, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.enter(ctx, "Get"); err != nil {
+		return VM{}, err
+	}
+	v, err := f.vm(name)
+	if err != nil {
+		return VM{}, err
+	}
+	state := StateStopped
+	if v.running {
+		state = StateRunning
+	}
+	return VM{Source: SourceLocal, Name: name, State: state}, nil
+}

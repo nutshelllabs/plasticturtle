@@ -520,6 +520,56 @@ func TestHeldVMsSurviveInteractiveList(t *testing.T) {
 	}
 }
 
+// Only create lists tart's VMs. tart list sizes every disk, so a verb that
+// listed would cost a fraction of a second per VM on the host; the others ask
+// tart get about the one VM they name, or nothing at all.
+func TestVMVerbsNeverListTart(t *testing.T) {
+	w := newVMWorld(t)
+	w.wantOK(openCfg, "create", "--key", "up", "--config", "-")
+	w.wantOK(openCfg, "create", "--key", "down", "--config", "-")
+	w.wantOK("", "stop", "--key", "down")
+
+	listed := errors.New("a vm verb listed tart")
+	w.fake.FailNext("List", listed)
+	if g := w.wantOK("", "get", "--key", "up"); g["state"] != "running" {
+		t.Errorf("get running = %v", g)
+	}
+	if g := w.wantOK("", "get", "--key", "down"); g["state"] != "stopped" {
+		t.Errorf("get stopped = %v", g)
+	}
+	raw, code := w.vmRaw("", "list", "--json")
+	var rows []vmView
+	if err := json.Unmarshal([]byte(raw), &rows); code != 0 || err != nil {
+		t.Fatalf("list: exit %d, %v\n%s", code, err, raw)
+	}
+	if len(rows) != 2 || rows[0].State != "stopped" || rows[1].State != "running" {
+		t.Errorf("list = %+v", rows)
+	}
+	w.wantOK("", "stop", "--key", "up")
+	w.wantOK("", "delete", "--key", "up")
+	w.wantOK("", "delete", "--key", "down")
+	if _, err := w.fake.List(context.Background()); !errors.Is(err, listed) {
+		t.Fatalf("the armed List failure was consumed by a vm verb (List = %v)", err)
+	}
+}
+
+// A running record is rendered from tart get: a failure is tart_failed, never
+// a stopped vm, and a vm tart no longer runs is stopped.
+func TestVMRunningRecordFollowsTartGet(t *testing.T) {
+	w := newVMWorld(t)
+	w.wantOK(openCfg, "create", "--key", "up", "--config", "-")
+
+	w.fake.FailNext("Get", errors.New("tart exploded"))
+	w.wantCode(headless.CodeTartFailed, "", "get", "--key", "up")
+	w.fake.FailNext("Get", errors.New("tart exploded"))
+	w.wantCode(headless.CodeTartFailed, "", "list")
+
+	w.fake.SetRunning(w.record("up").VM(), false)
+	if g := w.wantOK("", "get", "--key", "up"); g["state"] != "stopped" || g["ip"] != nil || g["ready"] != false {
+		t.Errorf("get of a vm tart no longer runs = %v", g)
+	}
+}
+
 // A stopped record whose clone vanished behind plasticturtle's back names no
 // vm: every verb on the key answers unknown_key and the key can be created anew.
 func TestVMStoppedRecordWithoutCloneIsUnknown(t *testing.T) {
@@ -534,10 +584,10 @@ func TestVMStoppedRecordWithoutCloneIsUnknown(t *testing.T) {
 	}
 
 	// A tart failure is not evidence the clone is gone.
-	w.fake.FailNext("List", errors.New("tart exploded"))
+	w.fake.FailNext("Get", errors.New("tart exploded"))
 	w.wantCode(headless.CodeTartFailed, "", "get", "--key", "gone")
 	if w.record("gone") == nil {
-		t.Fatal("record dropped on a tart list failure")
+		t.Fatal("record dropped on a tart get failure")
 	}
 
 	for _, verb := range []string{"get", "start", "delete"} {

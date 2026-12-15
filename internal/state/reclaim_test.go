@@ -64,6 +64,9 @@ func (d *deadlineRecorder) Run(ctx context.Context, name string, opts tart.RunOp
 }
 func (d *deadlineRecorder) IP(ctx context.Context, name string) (string, error) { return "", nil }
 func (d *deadlineRecorder) List(ctx context.Context) ([]tart.VM, error)         { return nil, nil }
+func (d *deadlineRecorder) Get(ctx context.Context, name string) (tart.VM, error) {
+	return tart.VM{}, tart.ErrNotFound
+}
 
 // Reclaiming a VM must be bounded, because it runs under the project's
 // exclusive lock.

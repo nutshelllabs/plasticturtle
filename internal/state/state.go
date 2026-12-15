@@ -1004,7 +1004,9 @@ func forceStopVM(ctx context.Context, tc tart.Client, name string) error {
 }
 
 // ForceStopVM is forceStopVM for callers outside this package (the held
-// lifecycle's own reconcile). A VM that is not running counts as stopped.
+// lifecycle's own reconcile). A VM that is not running, or that tart no longer
+// has, counts as stopped. It asks tart get rather than listing, so its cost
+// does not grow with the number of VMs on the host.
 func ForceStopVM(ctx context.Context, tc tart.Client, name string) error {
 	if tc == nil || name == "" {
 		return nil
@@ -1013,17 +1015,18 @@ func ForceStopVM(ctx context.Context, tc tart.Client, name string) error {
 	defer cancel()
 
 	// A VM that is already stopped makes `tart stop` fail; that is the outcome
-	// we wanted, so the list below is what actually decides.
+	// we wanted, so the tart get below is what actually decides.
 	_ = tc.Stop(ctx, name, true)
 
-	vms, err := tc.List(ctx)
-	if err != nil {
-		return fmt.Errorf("state: list vms: %w", err)
+	vm, err := tc.Get(ctx, name)
+	if errors.Is(err, tart.ErrNotFound) {
+		return nil
 	}
-	for _, vm := range vms {
-		if vm.Name == name && vm.State == tart.StateRunning {
-			return fmt.Errorf("state: vm %s did not stop", name)
-		}
+	if err != nil {
+		return fmt.Errorf("state: get vm: %w", err)
+	}
+	if vm.State == tart.StateRunning {
+		return fmt.Errorf("state: vm %s did not stop", name)
 	}
 	return nil
 }

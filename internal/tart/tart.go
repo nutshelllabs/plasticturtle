@@ -41,7 +41,7 @@ const (
 	SourceOCI   Source = "oci"
 )
 
-// State is a VM's run state as reported by tart list.
+// State is a VM's run state as reported by tart list and tart get.
 type State string
 
 const (
@@ -114,7 +114,14 @@ type Client interface {
 	IP(ctx context.Context, name string) (string, error)
 
 	// List returns all VMs and images known to tart, local and OCI-cached.
+	// It sizes every disk, so it costs a fraction of a second per VM; a caller
+	// asking about one VM it can name should use Get.
 	List(ctx context.Context) ([]VM, error)
+
+	// Get reports one VM's state (Name, Source local, State; sizes stay zero),
+	// or ErrNotFound if tart has no VM by that name. Its cost does not grow
+	// with the number of VMs.
+	Get(ctx context.Context, name string) (VM, error)
 }
 
 // The CLI implementation lives in cli.go and the in-memory Fake in fake.go;

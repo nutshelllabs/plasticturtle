@@ -134,6 +134,35 @@ func (c *cli) List(ctx context.Context) ([]VM, error) {
 	return parseList(out)
 }
 
+func (c *cli) Get(ctx context.Context, name string) (VM, error) {
+	out, err := c.r.Run(ctx, c.bin, "get", name, "--format", "json")
+	if err != nil {
+		return VM{}, mapErr(name, err)
+	}
+	state, err := parseGet(out)
+	if err != nil {
+		return VM{}, fmt.Errorf("tart get %s: %w", name, err)
+	}
+	return VM{Name: name, Source: SourceLocal, State: state}, nil
+}
+
+// parseGet decodes the State of `tart get --format json`. Only State is read:
+// tart prints Size there as a string and Disk as null for a running VM, so the
+// output does not fit VM. Anything that does not name a state is an error,
+// never a stopped VM.
+func parseGet(out []byte) (State, error) {
+	var got struct {
+		State string `json:"State"`
+	}
+	if err := json.Unmarshal(out, &got); err != nil {
+		return "", fmt.Errorf("parse json: %w", err)
+	}
+	if got.State == "" {
+		return "", fmt.Errorf("no State in output %q", strings.TrimSpace(string(out)))
+	}
+	return State(strings.ToLower(got.State)), nil
+}
+
 // parseList decodes `tart list --format json`. tart reports the source of an
 // OCI image as "OCI" but the local one as "local", so case is normalized here
 // rather than forcing every caller to compare case-insensitively.

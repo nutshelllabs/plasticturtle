@@ -32,8 +32,8 @@ removed in one place only.
 - **Reconciled on every call.** Each verb takes its key's lock and reconciles
   the record with supervisor liveness before it acts. A `stopped` record
   whose clone is missing from the invocation's tart home (`TART_HOME`) is
-  then removed, and the key answers `unknown_key`. If `tart list` fails the
-  record is kept and the verb answers `tart_failed`.
+  then removed, and the key answers `unknown_key`. If `tart get` fails for any
+  reason other than a missing VM, the record is kept and the verb answers `tart_failed`.
 - **Fail closed on the network.** `network` is required in the config. A
   `restricted` policy boots only behind the verified firewall shim
   (`plasticturtle setup`). Nothing in the headless path bypasses it.
@@ -165,10 +165,11 @@ as done.
 ```
 
 - `state` is one of `creating`, `running`, `stopping`, `stopped`. It is the
-  record reconciled with supervisor liveness and `tart list`.
+  record reconciled with supervisor liveness and, for a running record,
+  `tart get` on its VM.
 - `ready` is `true` only if a fresh ssh dial and a trivial command (`true`)
   answer within 5 s. It is attempted only when `state` is `running`.
-  `tart list` reports a hung guest as running, so `ready` never comes from it.
+  `tart get` reports a hung guest as running, so `ready` never comes from it.
 - `ip` is `null` unless the VM is running.
 - `cpu` and `memory` are the config's values, and `null` means inherited from
   the image.

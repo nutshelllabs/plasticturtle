@@ -68,6 +68,16 @@ func (f *fakeTart) List(ctx context.Context) ([]tart.VM, error) {
 	return out, nil
 }
 
+func (f *fakeTart) Get(ctx context.Context, name string) (tart.VM, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	vm, ok := f.vms[name]
+	if !ok {
+		return tart.VM{}, tart.ErrNotFound
+	}
+	return vm, nil
+}
+
 func (f *fakeTart) Stop(ctx context.Context, name string, force bool) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()

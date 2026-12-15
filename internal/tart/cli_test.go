@@ -260,6 +260,13 @@ func TestErrorMapping(t *testing.T) {
 			want:   ErrNotFound,
 		},
 		{
+			name:   "get of a missing vm",
+			argv:   "tart get pt-missing --format json",
+			stderr: `tart [get pt-missing --format json]: exit status 2: the specified VM "pt-missing" does not exist`,
+			call:   func(c Client) error { _, err := c.Get(context.Background(), "pt-missing"); return err },
+			want:   ErrNotFound,
+		},
+		{
 			name:   "ip before the guest has a lease",
 			argv:   "tart ip tahoe-base",
 			stderr: realNoIPStderr,
@@ -360,4 +367,37 @@ func TestListEmptyAndInvalid(t *testing.T) {
 			t.Fatal("List swallowed a command failure")
 		}
 	})
+}
+
+// realGetJSON is verbatim output of `tart get <vm> --format json` from tart
+// 2.42.0 for a running VM: Size is a string and Disk is null, so it does not
+// decode into VM.
+const realGetJSON = `{"State":"running","Disk":null,"DiskFormat":"asif","Size":"95.659","CPU":4,"OS":"darwin","Display":"1024x768","Memory":8192,"MACAddress":"ca:45:4a:5c:9f:99","Running":true}`
+
+func TestGetParsesRealOutput(t *testing.T) {
+	c, r := newCLI(t)
+	r.Script("tart get pt-1 --format json", []byte(realGetJSON+"\n"), nil)
+	got, err := c.Get(context.Background(), "pt-1")
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if want := (VM{Source: SourceLocal, Name: "pt-1", State: StateRunning}); got != want {
+		t.Fatalf("Get = %+v, want %+v", got, want)
+	}
+}
+
+func TestGetRejectsOutputWithoutState(t *testing.T) {
+	for name, out := range map[string]string{
+		"empty":    "  \n",
+		"garbage":  "not json",
+		"no state": `{"Running":false}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			c, r := newCLI(t)
+			r.Script("tart get pt-1 --format json", []byte(out), nil)
+			if vm, err := c.Get(context.Background(), "pt-1"); err == nil {
+				t.Fatalf("Get = %+v, want an error", vm)
+			}
+		})
+	}
 }

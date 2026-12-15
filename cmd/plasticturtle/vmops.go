@@ -191,14 +191,11 @@ func (v *vmEnv) reconcile(ctx context.Context, id string) (*state.Instance, erro
 	if inst == nil || inst.State != state.StateStopped {
 		return inst, nil
 	}
-	vms, err := v.tart.List(ctx)
-	if err != nil {
+	switch _, err := v.tart.Get(ctx, inst.VM()); {
+	case err == nil:
+		return inst, nil
+	case !errors.Is(err, tart.ErrNotFound):
 		return nil, headless.Errorf(headless.CodeTartFailed, "%v", err)
-	}
-	for _, vm := range vms {
-		if vm.Source == tart.SourceLocal && vm.Name == inst.VM() {
-			return inst, nil
-		}
 	}
 	if err := os.Remove(v.store.InstancePath(id)); err != nil {
 		return nil, internalf("drop record of missing clone %s: %v", inst.VM(), err)
@@ -633,40 +630,41 @@ func (v *vmEnv) list(ctx context.Context) ([]vmView, error) {
 	return views, nil
 }
 
-// views renders records, consulting tart list once and probing every running
-// guest concurrently.
+// views renders records. Only a record that says running costs a tart call:
+// one tart get per such record, run concurrently, and a guest tart says is
+// running is then probed for readiness.
 func (v *vmEnv) views(ctx context.Context, recs []*state.Instance) ([]vmView, error) {
 	out := make([]vmView, len(recs))
-	if len(recs) == 0 {
-		return out, nil
-	}
-	vms, err := v.tart.List(ctx)
-	if err != nil {
-		return nil, headless.Errorf(headless.CodeTartFailed, "%v", err)
-	}
-	running := map[string]bool{}
-	for _, vm := range vms {
-		running[vm.Name] = vm.State == tart.StateRunning
-	}
-
+	errs := make([]error, len(recs))
 	var wg sync.WaitGroup
 	for i, inst := range recs {
 		out[i] = view(inst)
-		if out[i].State == string(state.StateRunning) && !running[inst.VM()] {
-			// The supervisor has not noticed yet; tart is the fresher witness.
-			out[i].State, out[i].IP = string(state.StateStopped), nil
-			out[i].Supervisor.Connected = false
-		}
-		if out[i].State != string(state.StateRunning) || inst.VMIP == "" {
+		if out[i].State != string(state.StateRunning) {
 			continue
 		}
 		wg.Add(1)
-		go func(i int, ip string) {
+		go func(i int, inst *state.Instance) {
 			defer wg.Done()
-			out[i].Ready = v.ready(ctx, ip)
-		}(i, inst.VMIP)
+			vm, err := v.tart.Get(ctx, inst.VM())
+			if err != nil && !errors.Is(err, tart.ErrNotFound) {
+				errs[i] = err
+				return
+			}
+			if err != nil || vm.State != tart.StateRunning {
+				// The supervisor has not noticed yet; tart is the fresher witness.
+				out[i].State, out[i].IP = string(state.StateStopped), nil
+				out[i].Supervisor.Connected = false
+				return
+			}
+			if inst.VMIP != "" {
+				out[i].Ready = v.ready(ctx, inst.VMIP)
+			}
+		}(i, inst)
 	}
 	wg.Wait()
+	if err := errors.Join(errs...); err != nil {
+		return nil, headless.Errorf(headless.CodeTartFailed, "%v", err)
+	}
 	return out, nil
 }
 
