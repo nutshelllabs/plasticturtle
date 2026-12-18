@@ -63,6 +63,10 @@ func (c *cli) Run(ctx context.Context, name string, opts RunOpts) (sys.Process, 
 	// included) lands on every running guest's pasteboard, and the guest agent
 	// echoes it back to the host stripped of its concealed marker.
 	args = append(args, "--no-clipboard")
+	// Always off: VMs are headless workers with no use for sound, and with it
+	// on, guest sound plays on the host and the host's audio input (the
+	// microphone) is attached to the guest.
+	args = append(args, "--no-audio")
 	if opts.Softnet {
 		args = append(args, "--net-softnet")
 	}

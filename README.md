@@ -509,6 +509,8 @@ What you get:
 - No clipboard sharing. Host<->guest clipboard sharing is disabled, so copy/paste
   between the host and a guest does not work — by design, since it would hand
   your host clipboard, secrets included, to whatever runs in the guest.
+- No audio pass-through. Guest sound does not play on the host, and the host's
+  audio input (microphone) is not attached to the guest.
 
 What you do not get:
 
